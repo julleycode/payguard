@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+*.db
+.env
+models/*.joblib
+dashboard/node_modules/
+dashboard/.next/
+.DS_Store
+*.egg-info/
+dist/
+build/
