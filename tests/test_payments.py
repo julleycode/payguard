@@ -1,0 +1,279 @@
+"""Real X402 flow with real signatures. The question is always: did money move?"""
+
+import asyncio
+import base64
+import json
+
+import pytest
+from conftest import Wallet, add_profile, add_tx, client_for, rows
+
+import main
+from api.routes import orchestrator
+from payment_gateway.monitor import normalize_address
+
+pytestmark = pytest.mark.filterwarnings("ignore")
+
+
+@pytest.mark.parametrize(
+    "method,path,usdc_units",
+    [
+        ("GET", "/api/market-data", 1000),
+        ("GET", "/api/sentiment-analysis", 2000),
+        ("POST", "/api/generate-report", 5000),
+    ],
+)
+async def test_paid_call_settles_and_is_recorded(api, chain, wallet, method, path, usdc_units):
+    await add_profile(wallet.address)
+    r = await wallet.pay(api, path, method)
+    assert r.status_code == 200
+    assert [s["value"] for s in chain.settled] == [usdc_units]
+    (tx,) = await rows()
+    assert tx.status == "settled"
+    assert tx.tx_hash == chain.settled[0]["tx"]
+    assert tx.amount_usd == usdc_units / 1e6
+    assert tx.endpoint == f"{method} {path}"
+    assert tx.policy_reason
+
+
+async def test_no_payment_no_data(api, chain):
+    for method, path in [("GET", "/api/market-data"), ("POST", "/api/generate-report")]:
+        r = await api.request(method, path)
+        assert r.status_code == 402
+        assert "btc_usd" not in r.text
+    assert not chain.settled and not await rows()
+
+
+# --- PayGuard must stop money, not just write about it ---
+
+
+@pytest.mark.parametrize("status", ["frozen", "suspended"])
+async def test_inactive_agent_cannot_pay(api, chain, wallet, status):
+    await add_profile(wallet.address, status=status)
+    r = await wallet.pay(api)
+    assert r.status_code == 402
+    assert "btc_usd" not in r.text
+    assert not chain.settled
+    (tx,) = await rows()
+    assert (tx.status, tx.policy_decision, tx.flagged) == ("blocked", "block", 1)
+    assert status in tx.policy_reason
+
+
+async def test_profile_address_case_does_not_matter(api, chain, wallet):
+    await add_profile(wallet.address.lower(), status="frozen")
+    assert (await wallet.pay(api)).status_code == 402
+    assert not chain.settled
+
+
+async def test_agent_max_per_tx(api, chain, wallet):
+    await add_profile(wallet.address, max_per_tx=0.0015)
+    assert (await wallet.pay(api)).status_code == 200
+    assert (await wallet.pay(api, "/api/sentiment-analysis")).status_code == 402
+    assert len(chain.settled) == 1
+
+
+async def test_agent_daily_cap(api, chain, wallet):
+    await add_profile(wallet.address, daily_cap=0.003)
+    codes = [(await wallet.pay(api)).status_code for _ in range(5)]
+    assert codes == [200, 200, 200, 402, 402]
+    assert len(chain.settled) == 3
+
+
+async def test_default_daily_cap_applies_without_profile(api, chain, wallet):
+    await add_tx(wallet.address, amount_usd=100.0)
+    assert (await wallet.pay(api)).status_code == 402
+    assert not chain.settled
+
+
+async def test_parallel_payments_cannot_exceed_cap(api, chain, wallet):
+    await add_profile(wallet.address, daily_cap=0.005)
+    headers = [await wallet.sign(api) for _ in range(25)]
+    rs = await asyncio.gather(*[api.get("/api/market-data", headers=h) for h in headers])
+    assert sorted(r.status_code for r in rs) == [200] * 5 + [402] * 20
+    assert len(chain.settled) == 5
+
+
+async def test_runaway_loop_is_stopped(api, chain, wallet):
+    """A normally quiet agent stuck in a loop gets cut off."""
+    from datetime import datetime, timedelta, timezone
+
+    await add_tx(
+        wallet.address, 40, timestamp=datetime.now(timezone.utc) - timedelta(days=2)
+    )
+    codes = [(await wallet.pay(api)).status_code for _ in range(45)]
+    assert codes[0] == 200
+    assert codes[-1] == 402
+    assert len(chain.settled) < 45
+
+
+async def test_unhandled_route_variants_never_charge(api, chain, wallet):
+    """These match the payment route but no handler, so charging would be for nothing."""
+    for method, path in [
+        ("GET", "/api/market-data/"),
+        ("GET", "//api/market-data"),
+        ("GET", "/API/market-data"),
+        ("HEAD", "/api/market-data"),
+    ]:
+        headers = await wallet.sign(api)
+        r = await api.request(method, path, headers=headers)
+        assert "btc_usd" not in r.text, path
+    assert not chain.settled
+
+
+# --- Fail closed ---
+
+
+async def test_evaluation_crash_denies_payment(api, chain, wallet, monkeypatch):
+    async def boom(_):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(orchestrator.policy_engine, "evaluate", boom)
+    assert (await wallet.pay(api)).status_code == 402
+    assert not chain.settled
+
+
+async def test_broken_event_feed_does_not_affect_payment(api, chain, wallet, monkeypatch):
+    async def boom(_):
+        raise RuntimeError("sse down")
+
+    monkeypatch.setattr(orchestrator, "_event_handlers", [boom])
+    assert (await wallet.pay(api)).status_code == 200
+
+
+# --- Forged, altered and reused payments ---
+
+
+def tamper(headers, **auth):
+    ((name, value),) = headers.items()
+    data = json.loads(base64.b64decode(value))
+    data["payload"]["authorization"].update(auth)
+    return {name: base64.b64encode(json.dumps(data).encode()).decode()}
+
+
+async def test_tampered_payment_rejected(api, chain, wallet):
+    headers = await wallet.sign(api)
+    for change in (
+        {"value": "1"},
+        {"to": Wallet().address},
+        {"from": Wallet().address},
+        {"validBefore": "1"},
+        {"nonce": "0x" + "11" * 32},
+    ):
+        r = await api.get("/api/market-data", headers=tamper(headers, **change))
+        assert r.status_code == 402, change
+    assert not chain.settled and not await rows()
+
+
+@pytest.mark.parametrize("value", ["garbage", "", "e30=", "bnVsbA==", "W10=", "A" * 20000])
+async def test_malformed_payment_header(api, chain, value):
+    r = await api.get("/api/market-data", headers={"PAYMENT-SIGNATURE": value})
+    assert r.status_code in (400, 402)
+    assert not chain.settled
+
+
+async def test_cheap_payment_cannot_buy_expensive_endpoint(api, chain, wallet):
+    headers = await wallet.sign(api, "/api/market-data")
+    r = await api.post("/api/generate-report", headers=headers)
+    assert r.status_code == 402
+    assert not chain.settled
+
+
+async def test_sequential_replay_rejected(api, chain, wallet):
+    headers = await wallet.sign(api)
+    codes = [(await api.get("/api/market-data", headers=headers)).status_code for _ in range(4)]
+    assert codes == [200, 402, 402, 402]
+    assert len(chain.settled) == 1
+
+
+async def test_parallel_replay_rejected(api, chain, wallet):
+    headers = await wallet.sign(api)
+    rs = await asyncio.gather(
+        *[api.get("/api/market-data", headers=headers) for _ in range(20)]
+    )
+    assert [r.status_code for r in rs].count(200) == 1
+    assert len(chain.settled) == 1
+
+
+async def test_address_case_cannot_reset_limits(api, chain, wallet):
+    """The signature is valid for any spelling of the address."""
+    await add_profile(wallet.address, daily_cap=0.001)
+    for spelling in (wallet.address, wallet.address.lower(), "0x" + wallet.address[2:].upper()):
+        headers = tamper(await wallet.sign(api), **{"from": spelling})
+        await api.get("/api/market-data", headers=headers)
+    assert len(chain.settled) == 1
+
+
+# --- Settlement problems ---
+
+
+async def test_unfunded_wallet_rejected_in_live_mode(api, chain, wallet):
+    chain.broke.add(wallet.address.lower())
+    assert (await wallet.pay(api)).status_code == 402
+    assert not chain.settled
+
+
+async def test_failed_settlement_returns_no_data_and_frees_budget(api, chain, wallet):
+    await add_profile(wallet.address, daily_cap=0.001)
+    chain.fail_settle = True
+    r = await wallet.pay(api)
+    assert r.status_code == 402 and "btc_usd" not in r.text
+    assert (await rows())[0].status == "failed"
+    chain.fail_settle = False
+    assert (await wallet.pay(api)).status_code == 200
+
+
+async def test_unknown_settlement_outcome_keeps_budget_reserved(chain, wallet, monkeypatch):
+    """After a facilitator timeout the transfer may have happened, so it must still count."""
+    import httpx
+    from x402.http import HTTPFacilitatorClient
+
+    async def timeout(*_a, **_k):
+        raise httpx.ReadTimeout("facilitator timed out")
+
+    monkeypatch.setattr(HTTPFacilitatorClient, "settle", timeout)
+    await add_profile(wallet.address, daily_cap=0.001)
+    async with client_for(main.create_app()) as api:
+        r = await wallet.pay(api)
+        assert r.status_code >= 400 and "btc_usd" not in r.text
+        assert (await rows())[0].status == "pending"
+        assert (await wallet.pay(api)).status_code == 402
+
+
+async def test_handler_crash_does_not_charge(chain, wallet, monkeypatch):
+    def boom(*_):
+        raise RuntimeError("feed down")
+
+    monkeypatch.setattr(main.random, "uniform", boom)
+    async with client_for(main.create_app()) as api:
+        assert (await wallet.pay(api)).status_code == 500
+    assert not chain.settled
+    assert (await rows())[0].status == "failed"
+
+
+# --- Testnet mode: settlement is skipped ---
+
+
+async def test_testnet_mode_replay_and_hashes(chain, wallet, monkeypatch):
+    monkeypatch.setattr(main, "TESTNET_MODE", True)
+    async with client_for(main.create_app()) as api:
+        headers = await wallet.sign(api)
+        assert (await api.get("/api/market-data", headers=headers)).status_code == 200
+        assert (await api.get("/api/market-data", headers=headers)).status_code == 402
+        assert (await wallet.pay(api)).status_code == 200
+    assert not chain.settled
+    assert len({t.tx_hash for t in await rows() if t.status == "settled"}) == 2
+
+
+async def test_agent_totals_under_load(api, chain):
+    wallets = [Wallet() for _ in range(10)]
+    for w in wallets:
+        await add_profile(w.address)
+    jobs = [(w, await w.sign(api)) for w in wallets for _ in range(8)]
+    rs = await asyncio.gather(*[api.get("/api/market-data", headers=h) for _, h in jobs])
+    assert {r.status_code for r in rs} == {200}
+    assert len(chain.settled) == 80
+    assert len({t.tx_hash for t in await rows()}) == 80
+    async with client_for(main.create_app(), headers={"X-API-Key": "test-key"}) as admin:
+        agents = (await admin.get("/dashboard/agents")).json()
+    assert {a["total_transactions"] for a in agents} == {8}
+    assert all(abs(a["total_spent"] - 0.008) < 1e-9 for a in agents)
+    assert {normalize_address(a["address"]) for a in agents} == {w.address for w in wallets}

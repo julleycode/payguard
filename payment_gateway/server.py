@@ -1,9 +1,10 @@
 """
 X402-gated API server. Mock business endpoints that require micropayments.
 Agents must pay USDC via X402 to access these endpoints.
+
+X402 only: payments here are NOT checked by PayGuard. Use main.py for that.
 """
 
-import hashlib
 import os
 import random
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from x402 import (
 from x402.http import HTTPFacilitatorClient
 from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
+
+from payment_gateway.guard import payment_id
 
 load_dotenv()
 
@@ -57,13 +60,10 @@ def create_x402_app() -> FastAPI:
 
         @resource_server.on_before_settle
         def _skip_settle(context):
-            # Generate a deterministic mock tx hash from the payment payload
-            payload_bytes = str(getattr(context, "payload", "")).encode()
-            mock_tx = "0x" + hashlib.sha256(payload_bytes).hexdigest()
             return SkipSettleResult(
                 result=SettleResponse(
                     success=True,
-                    transaction=mock_tx,
+                    transaction=payment_id(context.payment_payload),
                     network=NETWORK,
                 )
             )

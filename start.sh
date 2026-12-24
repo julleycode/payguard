@@ -5,6 +5,13 @@ set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
+# The dashboard needs PAYGUARD_API_KEY and DASHBOARD_PASSWORD from here too
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+
 echo "╔═══════════════════════════════════════════════╗"
 echo "║  PayGuard — AI Agent Payment Security         ║"
 echo "╚═══════════════════════════════════════════════╝"

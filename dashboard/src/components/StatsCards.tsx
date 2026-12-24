@@ -44,7 +44,7 @@ export default function StatsCards({ stats }: { stats: Stats | null }) {
       />
       <StatCard
         label="Volume"
-        value={`$${stats.total_volume_usd.toFixed(2)}`}
+        value={`$${stats.total_volume_usd.toFixed(4)}`}
         color="text-emerald-400"
       />
       <StatCard

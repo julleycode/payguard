@@ -21,22 +21,24 @@ function RiskBadge({ level }: { level: string }) {
 }
 
 export default function AuditPanel({
-  reports: initialReports,
+  reports,
+  onAudit,
 }: {
   reports: AuditReport[];
+  onAudit: () => Promise<void>;
 }) {
-  const [reports, setReports] = useState(initialReports);
   const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
 
   async function runAudit() {
     setRunning(true);
+    setError(null);
     try {
       await api.runAudit(24);
-      const updated = await api.auditReports();
-      setReports(updated);
+      await onAudit();
     } catch (e) {
-      console.error("Audit failed:", e);
+      setError(e instanceof Error ? e.message : "Audit failed");
     }
     setRunning(false);
   }
@@ -53,6 +55,8 @@ export default function AuditPanel({
           {running ? "Running..." : "Run Audit"}
         </button>
       </div>
+
+      {error && <p className="mb-3 text-xs text-red-300">{error}</p>}
 
       {!reports.length ? (
         <div className="card text-center text-gray-500 py-6 text-sm">

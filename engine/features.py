@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from db.database import async_session
-from db.models import Transaction
+from db.models import COUNTED_STATUSES, Transaction
 
 FEATURE_NAMES = [
     "velocity_1h",
@@ -32,6 +32,8 @@ class FeatureExtractor:
         ts = tx_data.get("timestamp", datetime.now(timezone.utc))
         if isinstance(ts, str):
             ts = datetime.fromisoformat(ts)
+        if isinstance(ts, datetime) and ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
 
         ref_time = ts if isinstance(ts, datetime) else datetime.now(timezone.utc)
 
@@ -42,6 +44,7 @@ class FeatureExtractor:
                 result = await session.execute(
                     select(func.count(Transaction.id)).where(
                         Transaction.sender == sender,
+                        Transaction.status.in_(COUNTED_STATUSES),
                         Transaction.timestamp >= cutoff,
                         Transaction.timestamp <= ref_time,
                     )
@@ -53,7 +56,10 @@ class FeatureExtractor:
                     func.avg(Transaction.amount_usd),
                     func.max(Transaction.amount_usd),
                     func.count(Transaction.id),
-                ).where(Transaction.sender == sender)
+                ).where(
+                    Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
+                )
             )
             row = result.one()
             avg_amount = float(row[0] or 0)
@@ -63,6 +69,7 @@ class FeatureExtractor:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                 )
             )
@@ -71,6 +78,7 @@ class FeatureExtractor:
             result = await session.execute(
                 select(func.count(func.distinct(Transaction.endpoint))).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                 )
             )
             unique_endpoints = int(result.scalar())

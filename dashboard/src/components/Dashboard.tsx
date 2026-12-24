@@ -55,9 +55,12 @@ export default function Dashboard() {
   }, [flaggedOnly]);
 
   useEffect(() => {
-    loadData();
+    const initial = setTimeout(loadData, 0);
     const interval = setInterval(loadData, 5000);
-    return () => clearInterval(interval);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(interval);
+    };
   }, [loadData]);
 
   const tabs: { key: Tab; label: string }[] = [
@@ -125,7 +128,7 @@ export default function Dashboard() {
       {error && (
         <div className="max-w-7xl mx-auto px-6 pt-4">
           <div className="bg-red-900/30 border border-red-800 rounded-lg px-4 py-3 text-sm text-red-300">
-            {error} — Is the PayGuard server running on port 8000?
+            {error} — Is the PayGuard server running?
           </div>
         </div>
       )}
@@ -203,7 +206,7 @@ export default function Dashboard() {
 
         {tab === "agents" && <AgentCards agents={agents} />}
 
-        {tab === "audit" && <AuditPanel reports={auditReports} />}
+        {tab === "audit" && <AuditPanel reports={auditReports} onAudit={loadData} />}
       </main>
     </div>
   );

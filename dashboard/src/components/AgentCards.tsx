@@ -23,7 +23,12 @@ export default function AgentCards({ agents }: { agents: Agent[] }) {
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-      {agents.map((agent) => (
+      {agents.map((agent) => {
+        const usage =
+          agent.daily_cap > 0
+            ? Math.min(100, (agent.spent_today / agent.daily_cap) * 100)
+            : 100;
+        return (
         <div key={agent.address} className="card">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
@@ -64,20 +69,21 @@ export default function AgentCards({ agents }: { agents: Agent[] }) {
             <div className="flex justify-between text-xs text-gray-500 mb-1">
               <span>Daily usage</span>
               <span>
-                {((agent.total_spent / agent.daily_cap) * 100).toFixed(0)}%
+                {usage.toFixed(0)}%
               </span>
             </div>
             <div className="score-bar">
               <div
                 className="score-bar-fill bg-blue-500"
                 style={{
-                  width: `${Math.min(100, (agent.total_spent / agent.daily_cap) * 100)}%`,
+                  width: `${usage}%`,
                 }}
               />
             </div>
           </div>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

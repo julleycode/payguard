@@ -2,12 +2,15 @@
 Audit report generation. Creates compliance-ready summaries of agent activity.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from db.database import async_session
-from db.models import AgentProfile, PolicyViolation, Transaction
+from db.models import COUNTED_STATUSES, AgentProfile, PolicyViolation, Transaction
+
+# Blocked and failed payments moved no money
+SPENT = case((Transaction.status.in_(COUNTED_STATUSES), Transaction.amount_usd), else_=0.0)
 
 
 class AuditReporter:
@@ -17,14 +20,14 @@ class AuditReporter:
 
         async with async_session() as session:
             profile = await session.execute(
-                select(AgentProfile).where(AgentProfile.address == agent_address)
+                select(AgentProfile).where(func.lower(AgentProfile.address) == agent_address.lower())
             )
             agent = profile.scalar_one_or_none()
 
             daily_tx = await session.execute(
                 select(
                     func.count(Transaction.id),
-                    func.coalesce(func.sum(Transaction.amount_usd), 0.0),
+                    func.coalesce(func.sum(SPENT), 0.0),
                 ).where(
                     Transaction.sender == agent_address,
                     Transaction.timestamp >= today_start,
@@ -74,7 +77,7 @@ class AuditReporter:
             total = await session.execute(
                 select(
                     func.count(Transaction.id),
-                    func.coalesce(func.sum(Transaction.amount_usd), 0.0),
+                    func.coalesce(func.sum(SPENT), 0.0),
                 ).where(Transaction.timestamp >= today_start)
             )
             total_row = total.one()
@@ -106,7 +109,7 @@ class AuditReporter:
                 select(
                     Transaction.sender,
                     func.count(Transaction.id).label("tx_count"),
-                    func.sum(Transaction.amount_usd).label("total_spend"),
+                    func.sum(SPENT).label("total_spend"),
                 )
                 .where(Transaction.timestamp >= today_start)
                 .group_by(Transaction.sender)

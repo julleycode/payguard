@@ -61,10 +61,11 @@ class AgentWallet:
                     settle = self._http_helper.get_payment_settle_response(
                         lambda name: response.headers.get(name)
                     )
-                    tx_record["settled"] = True
+                    tx_record["settled"] = settle.success
                     tx_record["tx_hash"] = getattr(settle, "transaction", None)
                 except Exception:
-                    tx_record["settled"] = True
+                    # No settlement header: a free endpoint, nothing was paid
+                    pass
 
             self.tx_log.append(tx_record)
 

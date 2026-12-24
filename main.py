@@ -3,19 +3,23 @@ PayGuard — AI-powered compliance layer for autonomous agent payments.
 Unified server: X402-gated endpoints + PayGuard pipeline + dashboard API.
 """
 
-import asyncio
-import hashlib
+import logging
 import os
 import random
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 
 import uvicorn
 from dotenv import load_dotenv
+from eth_utils import is_address
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from x402 import (
     FacilitatorConfig,
     RecoveredVerifyResult,
@@ -30,15 +34,18 @@ from x402.mechanisms.evm.exact import ExactEvmServerScheme
 
 from api.routes import orchestrator
 from api.routes import router as dashboard_router
-from db.database import init_db
-from payment_gateway.monitor import extract_payer_from_payload, log_transaction
+from db.database import async_session, init_db
+from payment_gateway.guard import PaymentGuard, payment_id
 
 load_dotenv()
+
+logger = logging.getLogger("payguard")
 
 FACILITATOR_URL = os.getenv("FACILITATOR_URL", "https://x402.org/facilitator")
 SERVER_ADDRESS = os.getenv("SERVER_EVM_ADDRESS")
 NETWORK = os.getenv("NETWORK", "eip155:84532")
 TESTNET_MODE = os.getenv("TESTNET_MODE", "true").lower() == "true"
+CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3001")
 
 ROUTE_CONFIG = {
     "GET /api/market-data": {
@@ -55,28 +62,34 @@ ROUTE_CONFIG = {
     },
 }
 
-ROUTE_PRICES = {}
-for _rk, _rc in ROUTE_CONFIG.items():
-    ROUTE_PRICES[_rk] = float(_rc["accepts"][0]["price"].replace("$", ""))
-
-# Pending settlements queue — on_after_settle is sync, so we enqueue for async processing
-_settle_queue: asyncio.Queue = asyncio.Queue()
+TESTNETS = ("eip155:84532", "eip155:11155111")
 
 
-async def _process_settlements():
-    """Background task: pull settle events, evaluate THEN log with results."""
-    while True:
-        tx_data = await _settle_queue.get()
-        try:
-            evaluation = await orchestrator.evaluate_transaction(tx_data)
+def check_config() -> None:
+    """Refuse to start with settings that would lose money or expose data."""
+    problems = []
+    if not SERVER_ADDRESS or not is_address(SERVER_ADDRESS):
+        problems.append("SERVER_EVM_ADDRESS must be a valid EVM address")
+    if TESTNET_MODE and NETWORK not in TESTNETS:
+        problems.append(
+            f"TESTNET_MODE skips settlement, so it cannot run on {NETWORK}; set TESTNET_MODE=false"
+        )
+    if not TESTNET_MODE and not os.getenv("PAYGUARD_API_KEY"):
+        problems.append("PAYGUARD_API_KEY is required when TESTNET_MODE=false")
+    if problems:
+        raise RuntimeError("Invalid configuration: " + "; ".join(problems))
+    if not os.getenv("PAYGUARD_API_KEY"):
+        logger.warning("PAYGUARD_API_KEY is not set: the dashboard API is open to anyone")
 
-            tx_data["policy_decision"] = evaluation["policy"]["decision"]
-            tx_data["anomaly_score"] = evaluation["anomaly"]["score"]
-            tx_data["flagged"] = 1 if evaluation["final_decision"] in ("block", "review") else 0
 
-            await log_transaction(tx_data)
-        except Exception as e:
-            print(f"[PayGuard] Settlement processing error: {e}")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    check_config()
+    await init_db()
+    print(f"PayGuard started. X402={'testnet' if TESTNET_MODE else 'live'} | Network={NETWORK}")
+    print(f"Server wallet: {SERVER_ADDRESS}")
+    print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
+    yield
 
 
 def create_app() -> FastAPI:
@@ -84,7 +97,14 @@ def create_app() -> FastAPI:
         title="PayGuard",
         description="AI-powered compliance layer for autonomous agent payments via X402",
         version="0.1.0",
+        lifespan=lifespan,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(_request, exc):
+        # The default handler echoes the input, which crashes on NaN and Infinity
+        errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
 
     resource_server = x402ResourceServer(
         HTTPFacilitatorClient(FacilitatorConfig(url=FACILITATOR_URL))
@@ -107,51 +127,16 @@ def create_app() -> FastAPI:
 
         @resource_server.on_before_settle
         def _skip_settle(context):
-            payload_bytes = str(getattr(context, "payload", "")).encode()
-            mock_tx = "0x" + hashlib.sha256(payload_bytes).hexdigest()
             return SkipSettleResult(
-                result=SettleResponse(success=True, transaction=mock_tx, network=NETWORK)
+                result=SettleResponse(
+                    success=True,
+                    transaction=payment_id(context.payment_payload),
+                    network=NETWORK,
+                )
             )
 
-    # --- PayGuard monitor hook: fires after every successful settlement ---
-    @resource_server.on_after_settle
-    def _on_settled(context):
-        payment_payload = getattr(context, "payment_payload", None)
-        settle_result = getattr(context, "result", None)
-        requirements = getattr(context, "requirements", None)
-
-        payer = extract_payer_from_payload(payment_payload) if payment_payload else "unknown"
-        tx_hash = getattr(settle_result, "transaction", None) if settle_result else None
-        pay_to = getattr(requirements, "pay_to", SERVER_ADDRESS) if requirements else SERVER_ADDRESS
-
-        transport = getattr(context, "transport_context", None)
-        method = "GET"
-        path = "/unknown"
-        if transport:
-            req = getattr(transport, "request", None)
-            if req:
-                method = getattr(req, "method", "GET")
-                path = getattr(req, "path", "/unknown")
-
-        route_key = f"{method} {path}"
-        amount = ROUTE_PRICES.get(route_key, 0.01)
-
-        tx_data = {
-            "timestamp": datetime.now(timezone.utc),
-            "sender": payer,
-            "receiver": pay_to,
-            "amount_usd": amount,
-            "endpoint": route_key,
-            "method": method,
-            "status": "settled",
-            "tx_hash": tx_hash,
-            "network": NETWORK,
-        }
-
-        try:
-            _settle_queue.put_nowait(tx_data)
-        except Exception:
-            pass
+    # --- PayGuard: approves or denies every verified payment before it settles ---
+    PaymentGuard(orchestrator, NETWORK).register(resource_server)
 
     # --- X402-gated business endpoints ---
 
@@ -208,25 +193,27 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "x402_enabled": True, "network": NETWORK, "testnet_mode": TESTNET_MODE}
+        try:
+            async with async_session() as session:
+                await session.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("Health check: database unavailable")
+            return JSONResponse({"status": "database_unavailable"}, status_code=503)
+        return {
+            "status": "ok",
+            "x402_enabled": True,
+            "network": NETWORK,
+            "testnet_mode": TESTNET_MODE,
+        }
 
     # --- Middleware (last added = outermost) ---
     app.add_middleware(PaymentMiddlewareASGI, routes=ROUTE_CONFIG, server=resource_server)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=[o.strip() for o in CORS_ORIGINS.split(",") if o.strip()],
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.on_event("startup")
-    async def startup():
-        await init_db()
-        asyncio.create_task(_process_settlements())
-        print(f"PayGuard started. X402={'testnet' if TESTNET_MODE else 'live'} | Network={NETWORK}")
-        print(f"Server wallet: {SERVER_ADDRESS}")
-        print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
 
     return app
 
@@ -238,5 +225,5 @@ if __name__ == "__main__":
         "main:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
-        reload=True,
+        reload=os.getenv("RELOAD", "false").lower() == "true",
     )

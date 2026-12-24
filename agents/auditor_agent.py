@@ -6,11 +6,14 @@ Reviews flagged transactions, generates narrative reports, stores audit trail.
 import json
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import case, desc, func, select
 
 from db.database import async_session
-from db.models import AgentProfile, AuditReport, PolicyViolation, Transaction
-from engine.llm_analyzer import LLMAnalyzer
+from db.models import COUNTED_STATUSES, AgentProfile, AuditReport, PolicyViolation, Transaction
+from engine.llm_analyzer import LLMAnalyzer, logger, parse_llm_json
+
+# Blocked and failed payments moved no money
+SPENT = case((Transaction.status.in_(COUNTED_STATUSES), Transaction.amount_usd), else_=0.0)
 
 AUDIT_PROMPT = """You are PayGuard's Compliance Auditor, reviewing AI agent payment activity.
 
@@ -41,7 +44,7 @@ class AuditorAgent:
             total = await session.execute(
                 select(
                     func.count(Transaction.id),
-                    func.coalesce(func.sum(Transaction.amount_usd), 0.0),
+                    func.coalesce(func.sum(SPENT), 0.0),
                 ).where(Transaction.timestamp >= period_start)
             )
             total_row = total.one()
@@ -140,14 +143,14 @@ class AuditorAgent:
 
         async with async_session() as session:
             profile = await session.execute(
-                select(AgentProfile).where(AgentProfile.address == address)
+                select(AgentProfile).where(func.lower(AgentProfile.address) == address.lower())
             )
             agent = profile.scalar_one_or_none()
 
             stats = await session.execute(
                 select(
                     func.count(Transaction.id),
-                    func.coalesce(func.sum(Transaction.amount_usd), 0.0),
+                    func.coalesce(func.sum(SPENT), 0.0),
                     func.coalesce(func.avg(Transaction.anomaly_score), 0.0),
                     func.coalesce(func.max(Transaction.anomaly_score), 0.0),
                 ).where(
@@ -165,6 +168,15 @@ class AuditorAgent:
                 )
             )
             flagged_count = int(flagged.scalar())
+
+            blocked = await session.execute(
+                select(func.count(Transaction.id)).where(
+                    Transaction.sender == address,
+                    Transaction.policy_decision == "block",
+                    Transaction.timestamp >= period_start,
+                )
+            )
+            blocked_count = int(blocked.scalar())
 
             violations = await session.execute(
                 select(PolicyViolation)
@@ -187,6 +199,7 @@ class AuditorAgent:
             f"Transactions: {stats_row[0]}, Volume: ${float(stats_row[1]):.4f}\n"
             f"Avg anomaly score: {float(stats_row[2]):.3f}, Max: {float(stats_row[3]):.3f}\n"
             f"Flagged: {flagged_count}\n"
+            f"Blocked: {blocked_count}\n"
             f"Violations: {json.dumps(violation_list)}"
         )
 
@@ -198,7 +211,7 @@ class AuditorAgent:
             period_start=period_start,
             period_end=now,
             flagged_count=flagged_count,
-            blocked_count=0,
+            blocked_count=blocked_count,
             total_transactions=int(stats_row[0]),
             risk_level=llm_result.get("risk_level", "low"),
             summary=llm_result.get("summary", "Agent audit completed"),
@@ -222,6 +235,7 @@ class AuditorAgent:
                 "volume_usd": round(float(stats_row[1]), 4),
                 "avg_anomaly_score": round(float(stats_row[2]), 3),
                 "flagged": flagged_count,
+                "blocked": blocked_count,
             },
             "analysis": llm_result,
             "generated_at": now.isoformat(),
@@ -256,9 +270,14 @@ class AuditorAgent:
                         )
                         resp.raise_for_status()
                         content = resp.json()["choices"][0]["message"]["content"]
-                        return json.loads(content)
-            except Exception:
-                pass
+                        result = parse_llm_json(content)
+                        if not isinstance(result.get("summary"), str) or not isinstance(
+                            result.get("recommendations", []), list
+                        ):
+                            raise ValueError("LLM audit does not match the expected schema")
+                        return result
+            except Exception as e:
+                logger.warning("LLM audit failed, using deterministic rules: %r", e)
 
         return self._mock_audit(data)
 

@@ -10,3 +10,5 @@ dashboard/.next/
 *.egg-info/
 dist/
 build/
+*.db-wal
+*.db-shm

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from db.database import async_session
-from db.models import Transaction
+from db.models import COUNTED_STATUSES, Transaction
 from engine.features import FeatureExtractor
 from engine.llm_analyzer import LLMAnalyzer
 from engine.ml_scorer import MLAnomalyScorer
@@ -125,6 +125,7 @@ class AnomalyDetector:
             recent = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.timestamp >= now - timedelta(hours=1),
                 )
             )
@@ -133,18 +134,18 @@ class AnomalyDetector:
             baseline = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.timestamp >= now - timedelta(days=7),
                     Transaction.timestamp < now - timedelta(hours=1),
                 )
             )
             baseline_count = int(baseline.scalar())
 
-        if baseline_count < 10:
+        # A handful of calls is not a spike, however quiet the baseline was
+        if baseline_count < 10 or recent_count < 10:
             return 0.0
 
         hourly_avg = baseline_count / (7 * 24)
-        if hourly_avg == 0:
-            return 0.5 if recent_count > 5 else 0.0
 
         ratio = recent_count / hourly_avg
         if ratio > self.THRESHOLDS["velocity_zscore"]:
@@ -163,6 +164,7 @@ class AnomalyDetector:
                     func.max(Transaction.amount_usd),
                 ).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                 )
             )
@@ -185,6 +187,7 @@ class AnomalyDetector:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                 )
             )
@@ -196,6 +199,8 @@ class AnomalyDetector:
 
     def _off_hours_check(self, tx_data: dict) -> float:
         ts = tx_data.get("timestamp")
+        if isinstance(ts, datetime) and ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
         hour = ts.hour if isinstance(ts, datetime) else 12
         if hour >= 22 or hour < 6:
             return self.THRESHOLDS["off_hours_penalty"]
@@ -210,6 +215,7 @@ class AnomalyDetector:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                     Transaction.timestamp >= now - timedelta(minutes=2),
                 )

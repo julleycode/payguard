@@ -31,6 +31,7 @@ BOLD = "\033[1m"
 RST = "\033[0m"
 
 BASE = "http://127.0.0.1:8000"
+AUTH = {"X-API-Key": os.getenv("PAYGUARD_API_KEY", "")}
 
 
 def banner(text, char="="):
@@ -127,7 +128,7 @@ async def main():
     # -- SSE listener --
     async def listen_sse():
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
+            async with httpx.AsyncClient(timeout=None, headers=AUTH) as client:
                 async with client.stream("GET", f"{BASE}/dashboard/stream") as resp:
                     async for line in resp.aiter_lines():
                         if line.startswith("data:"):
@@ -153,13 +154,13 @@ async def main():
 
     # 1.1 Health check
     step("1.1", "Health check (free endpoint, no payment)")
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.get(f"{BASE}/health")
         ok(f"Status {G}{r.status_code}{RST} — Server healthy, X402 active")
 
     # 1.2 Unpaid request
     step("1.2", "Market data WITHOUT payment (expect HTTP 402)")
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.get(f"{BASE}/api/market-data")
         if r.status_code == 402:
             ok(f"Status {Y}402 Payment Required{RST} — Server correctly gates access")
@@ -195,7 +196,7 @@ async def main():
 
     # 2.1 Normal transaction evaluation
     step("2.1", "Evaluate a normal transaction through all 3 layers")
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.post(f"{BASE}/dashboard/evaluate", json={
             "sender": "0xAgent2Analyzer00000000000000000002",
             "receiver": "0xServerWallet0000000000000000000000",
@@ -276,7 +277,7 @@ async def main():
 
         attack["data"].setdefault("timestamp", datetime.now(timezone.utc).isoformat())
 
-        async with httpx.AsyncClient() as raw:
+        async with httpx.AsyncClient(headers=AUTH) as raw:
             r = await raw.post(f"{BASE}/dashboard/evaluate", json=attack["data"])
             ev = r.json()
             decision = ev["final_decision"]
@@ -301,7 +302,7 @@ async def main():
     from simulator.tx_generator import run_attack
     await run_attack("velocity_spike", agent_idx=0)
 
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.post(f"{BASE}/dashboard/evaluate", json={
             "sender": "0xAgent1DataFetcher000000000000000001",
             "receiver": "0xServerWallet0000000000000000000000",
@@ -323,7 +324,7 @@ async def main():
     # ================================================================
 
     step("4.1", "Triggering system-wide compliance audit...")
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.post(f"{BASE}/dashboard/audit/run?period_hours=168")
         audit = r.json()
         analysis = audit["analysis"]
@@ -342,7 +343,7 @@ async def main():
 
     await asyncio.sleep(1)
 
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.get(f"{BASE}/dashboard/stats")
         stats = r.json()
 
@@ -362,7 +363,7 @@ async def main():
                 print(f"    {D}{addr_short}{RST}  {a['transactions']} tx  ${a['spend_usd']:.4f}")
 
     # Violations
-    async with httpx.AsyncClient() as raw:
+    async with httpx.AsyncClient(headers=AUTH) as raw:
         r = await raw.get(f"{BASE}/dashboard/violations?limit=5")
         violations = r.json()
         if violations:

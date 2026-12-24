@@ -84,7 +84,7 @@ cd payguard
 
 # Create Python environment
 uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[ml]"
+uv pip install -e ".[dev]"
 
 # Configure environment
 cp .env.example .env
@@ -131,6 +131,35 @@ python demo_live.py
 python demo_live.py --quick
 ```
 
+## Tests
+
+```bash
+python -m pytest
+```
+
+The suite signs real X402 payments and runs them through the server against a local
+facilitator that checks signatures, amounts, nonces and balances. Only the chain is faked.
+
+## Running in Production
+
+PayGuard decides **before** settlement: a blocked payment gets HTTP 402, no data is returned
+and no money moves. If the evaluation itself fails, the payment is denied. `review` payments
+go through and are flagged.
+
+1. In `.env` set `TESTNET_MODE=false`, `NETWORK`, a `FACILITATOR_URL` that supports that
+   network, `SERVER_EVM_ADDRESS`, `PAYGUARD_API_KEY` and `DASHBOARD_PASSWORD`. The server
+   refuses to start on an unsafe combination.
+2. Run **one** API process (`uvicorn main:app`, no `--workers`). Spending caps are protected by
+   an in-process lock, so several processes could together exceed a cap.
+3. Build the dashboard with `npm run build` and run `npm start -- -p 3001`. It reads
+   `PAYGUARD_API_URL`, `PAYGUARD_API_KEY` and `DASHBOARD_PASSWORD` from its environment.
+4. Put both behind HTTPS and add rate limiting there; PayGuard has none.
+5. Back up the SQLite file, and watch for `Settlement outcome unknown` in the logs: those rows
+   stay `pending`, count towards the caps, and need a manual check on chain.
+
+Per-agent limits live in `agent_profiles` (`daily_cap`, `max_per_tx`, `status`). Any status other
+than `active` blocks the agent. Agents without a profile get the defaults in `engine/rules.py`.
+
 ## Project Structure
 
 ```
@@ -142,7 +171,8 @@ payguard/
 ├── payment_gateway/
 │   ├── client.py              # AgentWallet (x402 client)
 │   ├── server.py              # Standalone X402 server
-│   └── monitor.py             # Payment monitoring utilities
+│   ├── guard.py               # Approves or denies each payment before settlement
+│   └── monitor.py             # Payload helpers
 │
 ├── engine/
 │   ├── rules.py               # Policy engine (caps, velocity, allowlists)
@@ -208,6 +238,8 @@ payguard/
 | `POST /api/generate-report` | $0.005 | Analysis report |
 
 ### Dashboard
+Send `X-API-Key` when `PAYGUARD_API_KEY` is set.
+
 | Endpoint | Description |
 |----------|-------------|
 | `GET /dashboard/stats` | System statistics |
@@ -216,7 +248,7 @@ payguard/
 | `GET /dashboard/violations` | Policy violations |
 | `GET /dashboard/timeline` | Time-series chart data |
 | `GET /dashboard/stream` | SSE real-time events |
-| `POST /dashboard/evaluate` | Manual transaction evaluation |
+| `POST /dashboard/evaluate` | Dry-run evaluation (nothing is paid or stored as history) |
 | `POST /dashboard/audit/run` | Trigger compliance audit |
 | `GET /dashboard/audit/reports` | Audit report history |
 
@@ -225,9 +257,9 @@ payguard/
 1. Agent requests a paid API endpoint
 2. Server responds with **HTTP 402** + payment requirements (price, wallet, network)
 3. Agent signs a USDC transfer via **EIP-3009** (TransferWithAuthorization)
-4. Payment settles on Base Sepolia
-5. Server delivers the API response
-6. **PayGuard evaluates the transaction** through all 3 detection layers
+4. **PayGuard evaluates the payment** through all 3 detection layers and blocks it if needed
+5. The payment settles on Base Sepolia (skipped when `TESTNET_MODE=true`)
+6. Server delivers the API response
 
 ## License
 
