@@ -6,30 +6,27 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sse_starlette.sse import EventSourceResponse
 
 from agents.auditor_agent import AuditorAgent
 from agents.orchestrator import PayGuardOrchestrator
+from api import events
+from api.auth import require_api_key
 from db.database import async_session
-from db.models import AgentProfile, AuditReport, PolicyViolation, Transaction
+from db.models import COUNTED_STATUSES, AgentProfile, AuditReport, PolicyViolation, Transaction
 from engine.reporter import AuditReporter
+from payment_gateway.monitor import normalize_address
 
-router = APIRouter(prefix="/dashboard")
+router = APIRouter(prefix="/dashboard", dependencies=[Depends(require_api_key)])
 
 orchestrator = PayGuardOrchestrator()
 reporter = AuditReporter()
 auditor = AuditorAgent()
 
-_event_queue: asyncio.Queue = asyncio.Queue()
-
-
-async def _push_event(event: dict):
-    await _event_queue.put(event)
-
-
-orchestrator.on_event(_push_event)
+orchestrator.on_event(events.publish)
 
 
 # --- Real-time Stream ---
@@ -38,9 +35,15 @@ orchestrator.on_event(_push_event)
 @router.get("/stream")
 async def event_stream():
     async def generate():
-        while True:
-            event = await _event_queue.get()
-            yield {"event": "transaction", "data": json.dumps(event, default=str)}
+        queue: asyncio.Queue = asyncio.Queue(maxsize=events.MAX_QUEUED_EVENTS)
+        events.subscribers.add(queue)
+        try:
+            # Proxies hold back the headers until the first byte, so send one right away
+            yield {"comment": "connected"}
+            while True:
+                yield {"event": "transaction", "data": await queue.get()}
+        finally:
+            events.subscribers.discard(queue)
 
     return EventSourceResponse(generate())
 
@@ -50,8 +53,8 @@ async def event_stream():
 
 @router.get("/transactions")
 async def list_transactions(
-    limit: int = Query(50, le=200),
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=2**31),
     agent: str | None = None,
     flagged_only: bool = False,
 ):
@@ -59,7 +62,7 @@ async def list_transactions(
         query = select(Transaction).order_by(desc(Transaction.timestamp))
 
         if agent:
-            query = query.where(Transaction.sender == agent)
+            query = query.where(Transaction.sender == normalize_address(agent))
         if flagged_only:
             query = query.where(Transaction.flagged == 1)
 
@@ -80,7 +83,8 @@ async def list_transactions(
             "policy_decision": tx.policy_decision,
             "anomaly_score": tx.anomaly_score,
             "flagged": bool(tx.flagged),
-            "tx_hash": tx.tx_hash,
+            "policy_reason": tx.policy_reason,
+            "tx_hash": tx.tx_hash if tx.status == "settled" else None,
         }
         for tx in txs
     ]
@@ -95,6 +99,14 @@ async def list_agents():
         result = await session.execute(select(AgentProfile))
         agents = result.scalars().all()
 
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        spend = await session.execute(
+            select(func.lower(Transaction.sender), func.sum(Transaction.amount_usd))
+            .where(Transaction.timestamp >= today, Transaction.status.in_(COUNTED_STATUSES))
+            .group_by(func.lower(Transaction.sender))
+        )
+        spent_today = dict(spend.all())
+
     return [
         {
             "address": a.address,
@@ -102,6 +114,7 @@ async def list_agents():
             "status": a.status,
             "daily_cap": a.daily_cap,
             "max_per_tx": a.max_per_tx,
+            "spent_today": round(spent_today.get(a.address.lower(), 0.0), 6),
             "total_spent": a.total_spent,
             "total_transactions": a.total_transactions,
         }
@@ -111,14 +124,14 @@ async def list_agents():
 
 @router.get("/agents/{address}/report")
 async def agent_report(address: str):
-    return await reporter.agent_summary(address)
+    return await reporter.agent_summary(normalize_address(address))
 
 
 # --- Violations ---
 
 
 @router.get("/violations")
-async def list_violations(limit: int = Query(50, le=200)):
+async def list_violations(limit: int = Query(50, ge=1, le=200)):
     async with async_session() as session:
         result = await session.execute(
             select(PolicyViolation).order_by(desc(PolicyViolation.timestamp)).limit(limit)
@@ -150,7 +163,7 @@ async def system_stats():
 
 
 @router.get("/timeline")
-async def transaction_timeline(hours: int = Query(24, le=168)):
+async def transaction_timeline(hours: int = Query(24, ge=1, le=168)):
     now = datetime.now(timezone.utc)
     start = now - timedelta(hours=hours)
 
@@ -166,17 +179,15 @@ async def transaction_timeline(hours: int = Query(24, le=168)):
 
     buckets: dict[str, dict] = {}
     for tx in txs:
-        bucket_ts = tx.timestamp.replace(
-            minute=(tx.timestamp.minute // bucket_minutes) * bucket_minutes,
-            second=0,
-            microsecond=0,
-        )
+        epoch = int(tx.timestamp.timestamp())
+        bucket_ts = datetime.fromtimestamp(epoch - epoch % (bucket_minutes * 60), timezone.utc)
         key = bucket_ts.isoformat()
         if key not in buckets:
             buckets[key] = {"timestamp": key, "total": 0, "flagged": 0, "blocked": 0, "volume": 0.0, "avg_score": 0.0, "_scores": []}
         b = buckets[key]
         b["total"] += 1
-        b["volume"] += tx.amount_usd
+        if tx.status in COUNTED_STATUSES:
+            b["volume"] += tx.amount_usd
         if tx.flagged:
             b["flagged"] += 1
         if tx.policy_decision == "block":
@@ -198,19 +209,19 @@ async def transaction_timeline(hours: int = Query(24, le=168)):
 
 
 @router.post("/audit/run")
-async def trigger_audit(period_hours: int = Query(24)):
+async def trigger_audit(period_hours: int = Query(24, ge=1, le=8760)):
     result = await auditor.run_system_audit(period_hours=period_hours)
     return result
 
 
 @router.post("/audit/agent/{address}")
-async def trigger_agent_audit(address: str, period_hours: int = Query(24)):
-    result = await auditor.audit_agent(address, period_hours=period_hours)
+async def trigger_agent_audit(address: str, period_hours: int = Query(24, ge=1, le=8760)):
+    result = await auditor.audit_agent(normalize_address(address), period_hours=period_hours)
     return result
 
 
 @router.get("/audit/reports")
-async def list_audit_reports(limit: int = Query(20, le=50)):
+async def list_audit_reports(limit: int = Query(20, ge=1, le=50)):
     async with async_session() as session:
         result = await session.execute(
             select(AuditReport).order_by(desc(AuditReport.timestamp)).limit(limit)
@@ -238,9 +249,24 @@ async def list_audit_reports(limit: int = Query(20, le=50)):
 # --- Evaluate (manual trigger for demo) ---
 
 
+# PostgreSQL cannot store NUL, and control characters have no place in these fields
+PRINTABLE = r"^[^\x00-\x1f\x7f]*$"
+
+
+class EvaluateRequest(BaseModel):
+    sender: str = Field(min_length=1, max_length=42, pattern=PRINTABLE)
+    receiver: str = Field("", max_length=42, pattern=PRINTABLE)
+    amount_usd: float = Field(ge=0, allow_inf_nan=False, strict=True)
+    endpoint: str = Field(min_length=1, max_length=256, pattern=PRINTABLE)
+    method: str = Field("GET", max_length=10, pattern=PRINTABLE)
+    timestamp: datetime | None = None
+
+
 @router.post("/evaluate")
-async def evaluate_transaction(tx_data: dict):
-    if "timestamp" not in tx_data:
-        tx_data["timestamp"] = datetime.now(timezone.utc)
-    result = await orchestrator.evaluate_transaction(tx_data)
-    return result
+async def evaluate_transaction(request: EvaluateRequest):
+    """Dry run: scores a hypothetical payment. Nothing is paid or added to history."""
+    tx_data = request.model_dump()
+    tx_data["sender"] = normalize_address(request.sender)
+    ts = request.timestamp or datetime.now(timezone.utc)
+    tx_data["timestamp"] = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    return await orchestrator.evaluate_transaction(tx_data)

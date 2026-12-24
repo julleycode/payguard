@@ -8,6 +8,7 @@ export interface Transaction {
   method: string;
   status: string;
   policy_decision: string | null;
+  policy_reason: string | null;
   anomaly_score: number | null;
   flagged: boolean;
   tx_hash: string | null;
@@ -19,6 +20,7 @@ export interface Agent {
   status: string;
   daily_cap: number;
   max_per_tx: number;
+  spent_today: number;
   total_spent: number;
   total_transactions: number;
 }

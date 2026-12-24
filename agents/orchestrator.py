@@ -3,8 +3,13 @@ Orchestrator agent. Coordinates policy checks, ML anomaly detection,
 and LLM risk analysis for every incoming X402 transaction.
 """
 
+import logging
+import math
+
 from engine.detector import AnomalyDetector, AnomalyResult
 from engine.rules import Decision, PolicyEngine, PolicyResult
+
+logger = logging.getLogger("payguard")
 
 
 class PayGuardOrchestrator:
@@ -19,6 +24,12 @@ class PayGuardOrchestrator:
         self._event_handlers.append(handler)
 
     async def evaluate_transaction(self, tx_data: dict) -> dict:
+        amount = tx_data["amount_usd"]
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise ValueError("amount_usd must be a number")
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("amount_usd must be finite and not negative")
+
         policy_result = await self.policy_engine.evaluate(tx_data)
         anomaly_result = await self.anomaly_detector.score(tx_data)
         final_decision = self._resolve(policy_result, anomaly_result)
@@ -42,7 +53,11 @@ class PayGuardOrchestrator:
         }
 
         for handler in self._event_handlers:
-            await handler(evaluation)
+            try:
+                await handler(evaluation)
+            except Exception:
+                # A broken dashboard feed must not change a payment decision
+                logger.exception("Event handler failed")
 
         return evaluation
 

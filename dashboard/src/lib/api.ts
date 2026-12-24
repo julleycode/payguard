@@ -1,13 +1,14 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
+// Same origin: src/app/dashboard/[...path]/route.ts forwards to the PayGuard API
+// and adds the API key on the server, so the key never reaches the browser.
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, { cache: "no-store" });
+  const res = await fetch(path, { cache: "no-store" });
   if (!res.ok) throw new Error(`API ${path}: ${res.status}`);
   return res.json();
 }
 
 async function post<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
@@ -40,5 +41,5 @@ export const api = {
   timeline: (hours = 24) => get<TimelineBucket[]>(`/dashboard/timeline?hours=${hours}`),
   auditReports: () => get<AuditReport[]>("/dashboard/audit/reports"),
   runAudit: (hours = 24) => post<AuditReport>(`/dashboard/audit/run?period_hours=${hours}`),
-  sseUrl: () => `${process.env.NEXT_PUBLIC_SSE_URL || "http://127.0.0.1:8000"}/dashboard/stream`,
+  sseUrl: () => "/dashboard/stream",
 };

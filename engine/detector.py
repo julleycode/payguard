@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 
 from db.database import async_session
-from db.models import Transaction
+from db.models import COUNTED_STATUSES, Transaction
 from engine.features import FeatureExtractor
 from engine.llm_analyzer import LLMAnalyzer
 from engine.ml_scorer import MLAnomalyScorer
@@ -34,6 +34,8 @@ class AnomalyDetector:
         "amount_zscore": 3.0,
         "new_endpoint_penalty": 0.3,
         "off_hours_penalty": 0.15,
+        "velocity_max_score": 0.75,
+        "ml_max_score": 0.75,
         "review_threshold": 0.5,
         "freeze_threshold": 0.8,
     }
@@ -73,7 +75,9 @@ class AnomalyDetector:
             stat_flags.append(f"possible_loop:{loop_score:.2f}")
             stat_scores.append(loop_score)
 
-        stat_score = min(1.0, sum(stat_scores) / max(len(stat_scores), 1))
+        # The strongest signal decides. Averaging would let a weak extra flag, such as
+        # off-hours, lower the score of a serious one.
+        stat_score = max(stat_scores, default=0.0)
         if len(stat_scores) > 2:
             stat_score = min(1.0, stat_score * 1.3)
 
@@ -81,10 +85,9 @@ class AnomalyDetector:
         features = await self.feature_extractor.extract(tx_data)
         ml_score = self.ml_scorer.score(features)
 
-        if ml_score >= 0:
-            final_score = 0.4 * stat_score + 0.6 * ml_score
-        else:
-            final_score = stat_score
+        # The model can send a payment to review but not block it alone: it is trained on
+        # synthetic traffic, and blocking needs a reason that can be explained.
+        final_score = max(stat_score, min(ml_score, self.THRESHOLDS["ml_max_score"]))
 
         all_flags = list(stat_flags)
         if ml_score >= 0.5:
@@ -125,6 +128,7 @@ class AnomalyDetector:
             recent = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.timestamp >= now - timedelta(hours=1),
                 )
             )
@@ -133,22 +137,23 @@ class AnomalyDetector:
             baseline = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.timestamp >= now - timedelta(days=7),
                     Transaction.timestamp < now - timedelta(hours=1),
                 )
             )
             baseline_count = int(baseline.scalar())
 
-        if baseline_count < 10:
+        # A handful of calls is not a spike, however quiet the baseline was
+        if baseline_count < 10 or recent_count < 10:
             return 0.0
 
         hourly_avg = baseline_count / (7 * 24)
-        if hourly_avg == 0:
-            return 0.5 if recent_count > 5 else 0.0
 
         ratio = recent_count / hourly_avg
         if ratio > self.THRESHOLDS["velocity_zscore"]:
-            return min(1.0, (ratio - 1) / 5)
+            # Busier than usual is worth a look; loops and hard caps do the blocking
+            return min(self.THRESHOLDS["velocity_max_score"], (ratio - 1) / 5)
         return 0.0
 
     async def _amount_anomaly(self, tx_data: dict) -> float:
@@ -163,6 +168,7 @@ class AnomalyDetector:
                     func.max(Transaction.amount_usd),
                 ).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                 )
             )
@@ -185,6 +191,7 @@ class AnomalyDetector:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                 )
             )
@@ -196,6 +203,8 @@ class AnomalyDetector:
 
     def _off_hours_check(self, tx_data: dict) -> float:
         ts = tx_data.get("timestamp")
+        if isinstance(ts, datetime) and ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
         hour = ts.hour if isinstance(ts, datetime) else 12
         if hour >= 22 or hour < 6:
             return self.THRESHOLDS["off_hours_penalty"]
@@ -210,6 +219,7 @@ class AnomalyDetector:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == endpoint,
                     Transaction.timestamp >= now - timedelta(minutes=2),
                 )

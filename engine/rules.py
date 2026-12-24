@@ -10,7 +10,7 @@ from enum import Enum
 from sqlalchemy import func, select
 
 from db.database import async_session
-from db.models import PolicyViolation, Transaction
+from db.models import COUNTED_STATUSES, AgentProfile, PolicyViolation, Transaction
 
 
 class Decision(str, Enum):
@@ -76,13 +76,23 @@ DEFAULT_POLICIES: list[PolicyRule] = [
 
 class PolicyEngine:
     def __init__(self, rules: list[PolicyRule] | None = None):
-        self.rules = rules or DEFAULT_POLICIES
+        self.rules = DEFAULT_POLICIES if rules is None else rules
 
     async def evaluate(self, tx_data: dict) -> PolicyResult:
         violations = []
+        profile = await self._get_profile(tx_data["sender"])
+
+        if profile and profile.status != "active":
+            violations.append(
+                {
+                    "rule": "agent_status",
+                    "action": Decision.BLOCK.value,
+                    "detail": f"Agent is {profile.status}",
+                }
+            )
 
         for rule in self.rules:
-            violated = await self._check_rule(rule, tx_data)
+            violated = await self._check_rule(rule, tx_data, profile)
             if violated:
                 violations.append(
                     {
@@ -104,9 +114,25 @@ class PolicyEngine:
 
         return PolicyResult(decision=decision, violations=violations, reason=reasons)
 
-    async def _check_rule(self, rule: PolicyRule, tx_data: dict) -> str | None:
+    async def _get_profile(self, sender: str) -> AgentProfile | None:
+        async with async_session() as session:
+            result = await session.execute(
+                select(AgentProfile)
+                .where(func.lower(AgentProfile.address) == sender.lower())
+                .limit(1)
+            )
+            return result.scalar_one_or_none()
+
+    async def _check_rule(
+        self, rule: PolicyRule, tx_data: dict, profile: AgentProfile | None = None
+    ) -> str | None:
         check = rule.check
         params = rule.params
+        # Limits on the agent's own profile replace the defaults
+        if check in ("max_per_tx", "daily_cap") and profile:
+            own_limit = getattr(profile, check)
+            if own_limit is not None:
+                params = {**params, "max_usd": own_limit}
 
         if check == "max_per_tx":
             if tx_data["amount_usd"] > params["max_usd"]:
@@ -114,7 +140,8 @@ class PolicyEngine:
 
         elif check == "daily_cap":
             daily_total = await self._get_daily_spend(tx_data["sender"])
-            if daily_total + tx_data["amount_usd"] > params["max_usd"]:
+            # Rounded so float noise in the sum cannot trip or dodge the cap
+            if round(daily_total + tx_data["amount_usd"], 6) > params["max_usd"]:
                 return f"Daily spend ${daily_total:.2f} + ${tx_data['amount_usd']:.2f} exceeds cap ${params['max_usd']:.2f}"
 
         elif check == "velocity":
@@ -142,7 +169,7 @@ class PolicyEngine:
                 select(func.coalesce(func.sum(Transaction.amount_usd), 0.0)).where(
                     Transaction.sender == sender,
                     Transaction.timestamp >= today_start,
-                    Transaction.status == "settled",
+                    Transaction.status.in_(COUNTED_STATUSES),
                 )
             )
             return float(result.scalar())
@@ -153,6 +180,7 @@ class PolicyEngine:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == sender,
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.timestamp >= cutoff,
                 )
             )
@@ -164,6 +192,7 @@ class PolicyEngine:
             result = await session.execute(
                 select(func.count(Transaction.id)).where(
                     Transaction.sender == tx_data["sender"],
+                    Transaction.status.in_(COUNTED_STATUSES),
                     Transaction.endpoint == tx_data["endpoint"],
                     Transaction.timestamp >= cutoff,
                 )

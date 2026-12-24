@@ -61,10 +61,11 @@ class AgentWallet:
                     settle = self._http_helper.get_payment_settle_response(
                         lambda name: response.headers.get(name)
                     )
-                    tx_record["settled"] = True
+                    tx_record["settled"] = settle.success
                     tx_record["tx_hash"] = getattr(settle, "transaction", None)
                 except Exception:
-                    tx_record["settled"] = True
+                    # No settlement header: a free endpoint, nothing was paid
+                    pass
 
             self.tx_log.append(tx_record)
 
@@ -111,7 +112,7 @@ async def e2e_test():
     if result["data"]:
         print(f"  Data: {result['data']}")
     if result["payment"]["settled"]:
-        print(f"  Payment settled: True")
+        print("  Payment settled: True")
         print(f"  TX hash: {result['payment']['tx_hash']}")
     if result.get("error"):
         print(f"  Error: {result['error'][:200]}")
