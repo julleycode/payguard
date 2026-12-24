@@ -16,8 +16,21 @@ for _prefix in ("postgres://", "postgresql://"):
     if DATABASE_URL.startswith(_prefix):
         DATABASE_URL = "postgresql+asyncpg://" + DATABASE_URL.removeprefix(_prefix)
 
-engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True)
-IS_POSTGRES = engine.dialect.name == "postgresql"
+IS_POSTGRES = DATABASE_URL.startswith("postgresql")
+
+# Connections one server process may open on PostgreSQL: one for live events, the rest split
+# between queries and per-agent locks. Beyond that, requests wait instead of failing.
+DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "20"))
+if DB_MAX_CONNECTIONS < 3:
+    raise RuntimeError("DB_MAX_CONNECTIONS must be at least 3")
+LOCK_POOL_SIZE = (DB_MAX_CONNECTIONS - 1) // 2
+_pool = (
+    {"pool_size": DB_MAX_CONNECTIONS - 1 - LOCK_POOL_SIZE, "max_overflow": 0}
+    if IS_POSTGRES
+    else {}
+)
+
+engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True, **_pool)
 
 if engine.dialect.name == "sqlite":
 

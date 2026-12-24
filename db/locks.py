@@ -12,14 +12,14 @@ from weakref import WeakValueDictionary
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from .database import DATABASE_URL, IS_POSTGRES, engine
+from .database import DATABASE_URL, IS_POSTGRES, LOCK_POOL_SIZE, engine
 
 _local: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 # Its own pool: a payment holds its lock while it runs queries, so sharing one pool could
 # leave every connection waiting for another.
 lock_engine = (
-    create_async_engine(DATABASE_URL, pool_size=20, max_overflow=0, pool_pre_ping=True)
+    create_async_engine(DATABASE_URL, pool_size=LOCK_POOL_SIZE, max_overflow=0, pool_pre_ping=True)
     if IS_POSTGRES
     else None
 )

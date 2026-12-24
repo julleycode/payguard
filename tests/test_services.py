@@ -5,11 +5,12 @@ import asyncio
 import httpx
 import pytest
 from conftest import client_for
+from sqlalchemy import text
 
 import main
 from api import rate_limit
-from db.database import IS_POSTGRES
-from db.locks import single_server
+from db.database import DB_MAX_CONNECTIONS, IS_POSTGRES, async_session, engine
+from db.locks import lock_engine, sender_lock, single_server
 from services.market import MarketDataError, market
 
 
@@ -134,6 +135,21 @@ async def test_second_server_on_same_sqlite_file_refuses_to_start():
                 pass
     async with single_server():  # released again
         pass
+
+
+@pytest.mark.skipif(not IS_POSTGRES, reason="PostgreSQL only")
+async def test_connections_stay_within_the_limit():
+    """More agents than connections: they wait their turn, and none is refused."""
+    peak = 0
+
+    async def one_agent(i):
+        nonlocal peak
+        async with sender_lock(f"0x{i}"), async_session() as session:
+            await session.execute(text("SELECT pg_sleep(0.01)"))
+            peak = max(peak, engine.pool.checkedout() + lock_engine.pool.checkedout())
+
+    await asyncio.gather(*[one_agent(i) for i in range(100)])
+    assert 1 < peak < DB_MAX_CONNECTIONS
 
 
 @pytest.mark.skipif(not IS_POSTGRES, reason="PostgreSQL only")

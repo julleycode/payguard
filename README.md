@@ -152,7 +152,9 @@ go through and are flagged.
    refuses to start on an unsafe combination.
 2. With SQLite, run one API process; a second one refuses to start. For several, install
    `".[postgres]"`, set `DATABASE_URL=postgresql://...` and use `uvicorn main:app --workers N`.
-   Caps, replay protection and the live feed then work across processes.
+   Caps, replay protection and the live feed then work across processes. Each process opens up
+   to `DB_MAX_CONNECTIONS` (20) connections, so with PostgreSQL's default limit of 100 run at
+   most 4, or change either setting.
 3. Build the dashboard with `npm run build` and run `npm start -- -p 3001`. It reads
    `PAYGUARD_API_URL`, `PAYGUARD_API_KEY` and `DASHBOARD_PASSWORD` from its environment.
 4. Put both behind HTTPS. The API allows `RATE_LIMIT_PER_MINUTE` requests per client IP and
