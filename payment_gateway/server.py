@@ -13,10 +13,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from x402 import (
     FacilitatorConfig,
-    RecoveredVerifyResult,
     SettleResponse,
     SkipSettleResult,
-    VerifyResponse,
     x402ResourceServer,
 )
 from x402.http import HTTPFacilitatorClient
@@ -24,6 +22,7 @@ from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 
 from payment_gateway.guard import payment_id
+from payment_gateway.testnet import TestnetFacilitatorClient
 
 load_dotenv()
 
@@ -36,28 +35,11 @@ TESTNET_MODE = os.getenv("TESTNET_MODE", "true").lower() == "true"
 def create_x402_app() -> FastAPI:
     app = FastAPI(title="PayGuard - Protected API Services")
 
-    resource_server = x402ResourceServer(
-        HTTPFacilitatorClient(FacilitatorConfig(url=FACILITATOR_URL))
-    )
+    facilitator = TestnetFacilitatorClient if TESTNET_MODE else HTTPFacilitatorClient
+    resource_server = x402ResourceServer(facilitator(FacilitatorConfig(url=FACILITATOR_URL)))
     resource_server.register(NETWORK, ExactEvmServerScheme())
 
     if TESTNET_MODE:
-        # Recover from insufficient_balance errors on testnet by accepting
-        # the cryptographically valid signature even when the wallet is unfunded.
-        # The facilitator already verified the signature is valid (200 OK).
-        @resource_server.on_verify_failure
-        def _recover_verify(context):
-            err = str(getattr(context, "error", ""))
-            if "insufficient_balance" in err:
-                return RecoveredVerifyResult(
-                    result=VerifyResponse(
-                        is_valid=True,
-                        payer=getattr(context, "payer", None)
-                        or getattr(getattr(context, "payload", None), "payer", None),
-                    )
-                )
-            return None
-
         @resource_server.on_before_settle
         def _skip_settle(context):
             return SkipSettleResult(

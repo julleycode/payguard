@@ -22,10 +22,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from x402 import (
     FacilitatorConfig,
-    RecoveredVerifyResult,
     SettleResponse,
     SkipSettleResult,
-    VerifyResponse,
     x402ResourceServer,
 )
 from x402.http import HTTPFacilitatorClient
@@ -36,6 +34,7 @@ from api.routes import orchestrator
 from api.routes import router as dashboard_router
 from db.database import async_session, init_db
 from payment_gateway.guard import PaymentGuard, payment_id
+from payment_gateway.testnet import TestnetFacilitatorClient
 
 load_dotenv()
 
@@ -106,25 +105,11 @@ def create_app() -> FastAPI:
         errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
         return JSONResponse({"detail": errors}, status_code=422)
 
-    resource_server = x402ResourceServer(
-        HTTPFacilitatorClient(FacilitatorConfig(url=FACILITATOR_URL))
-    )
+    facilitator = TestnetFacilitatorClient if TESTNET_MODE else HTTPFacilitatorClient
+    resource_server = x402ResourceServer(facilitator(FacilitatorConfig(url=FACILITATOR_URL)))
     resource_server.register(NETWORK, ExactEvmServerScheme())
 
     if TESTNET_MODE:
-        @resource_server.on_verify_failure
-        def _recover_verify(context):
-            err = str(getattr(context, "error", ""))
-            if "insufficient_balance" in err:
-                return RecoveredVerifyResult(
-                    result=VerifyResponse(
-                        is_valid=True,
-                        payer=getattr(context, "payer", None)
-                        or getattr(getattr(context, "payload", None), "payer", None),
-                    )
-                )
-            return None
-
         @resource_server.on_before_settle
         def _skip_settle(context):
             return SkipSettleResult(

@@ -263,6 +263,19 @@ async def test_testnet_mode_replay_and_hashes(chain, wallet, monkeypatch):
     assert len({t.tx_hash for t in await rows() if t.status == "settled"}) == 2
 
 
+async def test_testnet_mode_accepts_unfunded_wallet_but_not_forgery(chain, wallet, monkeypatch):
+    chain.broke.add(wallet.address.lower())
+    victim = Wallet()
+    chain.broke.add(victim.address.lower())
+    monkeypatch.setattr(main, "TESTNET_MODE", True)
+    async with client_for(main.create_app()) as api:
+        assert (await wallet.pay(api)).status_code == 200
+        forged = tamper(await wallet.sign(api), **{"from": victim.address})
+        assert (await api.get("/api/market-data", headers=forged)).status_code == 402
+    (tx,) = await rows()
+    assert (tx.sender, tx.status) == (wallet.address, "settled")
+
+
 async def test_agent_totals_under_load(api, chain):
     wallets = [Wallet() for _ in range(10)]
     for w in wallets:

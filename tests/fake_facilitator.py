@@ -72,7 +72,7 @@ def create_fake_facilitator() -> FastAPI:
         if auth["nonce"] in st.used_nonces:
             return bad("nonce_already_used")
         if payer.lower() in st.broke:
-            return bad("insufficient_balance")
+            return bad("invalid_exact_evm_insufficient_balance")
         return {"isValid": True, "payer": payer}
 
     @app.get("/supported")
