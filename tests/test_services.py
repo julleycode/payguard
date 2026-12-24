@@ -5,6 +5,7 @@ import asyncio
 import httpx
 import pytest
 from conftest import client_for
+from fake_market import BLOCK, observation
 from sqlalchemy import text
 
 import main
@@ -14,14 +15,52 @@ from db.locks import lock_engine, sender_lock, single_server
 from services.market import MarketDataError, market
 
 
-async def test_prices_and_report_are_computed_from_the_source():
+async def test_prices_come_from_the_pools():
     prices = await market.prices()
-    assert (prices["btc_usd"], prices["eth_usd"], prices["sol_usd"]) == (102000, 3980, 200)
+    assert prices["btc_usd"] == pytest.approx(100_000, rel=1e-4)
+    assert prices["eth_usd"] == pytest.approx(4_000, rel=1e-4)
+    assert "Uniswap" in prices["source"]
+
+
+def constant_speed(blocks):
+    return blocks * 2
+
+
+def changed_speed(blocks):
+    """Today one block every 0.2 s, but one every 2 s until ten hours ago."""
+    recent = 180_000
+    return blocks * 0.2 if blocks < recent else 36_000 + (blocks - recent) * 2
+
+
+@pytest.mark.parametrize("speed", [constant_speed, changed_speed])
+async def test_report_uses_the_last_24_hours(market_replies, speed):
+    market_replies["seconds_ago"] = lambda block: speed(BLOCK - block)
+
+    def price(asset, block):
+        hours_ago = speed(BLOCK - block) / 3600
+        if asset == "eth":
+            return 4_000
+        return 100_000 if hours_ago >= 23.5 else 110_000 if 11 < hours_ago < 13 else 102_000
+
+    market_replies["prices"] = price
     report = await market.report()
-    assert report["assets"]["btc"]["change_24h_pct"] == 2.0
-    assert report["assets"]["eth"]["change_24h_pct"] == -0.5
-    assert report["assets"]["btc"]["range_24h_pct"] == 5.05
-    assert report["risk_level"] == "medium"
+    assert report["assets"]["btc"]["change_24h_pct"] == pytest.approx(2, abs=0.05)
+    assert report["assets"]["btc"]["range_24h_pct"] == pytest.approx(10, abs=0.05)
+    assert report["assets"]["eth"]["change_24h_pct"] == 0
+    assert report["risk_level"] == "high"
+
+
+async def test_busy_node_is_asked_again(market_replies):
+    market_replies["limited"] = 3
+    assert (await market.prices())["btc_usd"] > 0
+
+
+async def test_report_does_not_fetch_old_blocks_twice(market_replies):
+    await market.report()
+    market._cache.clear()
+    before = market_replies["calls"]
+    await market.report()
+    assert market_replies["calls"] - before <= 2  # latest block and its prices
 
 
 @pytest.mark.parametrize(
@@ -34,21 +73,21 @@ async def test_sentiment_levels(market_replies, index, overall):
 
 
 @pytest.mark.parametrize(
-    "reply",
+    "broken",
     [
-        (500, {}),
-        (429, {}),
-        (200, "<html>maintenance</html>"),
-        (200, {}),
-        (200, []),
-        (200, {"open": "0", "high": "1", "low": "1", "last": "1"}),
-        (200, {"open": "1", "high": "NaN", "low": "1", "last": "1"}),
-        (200, {"open": "1", "high": "1", "low": "-1", "last": "1"}),
-        (200, {"open": None, "high": "1", "low": "1", "last": "1"}),
+        {"rpc": (500, "")},
+        {"rpc": (429, "")},
+        {"rpc": (200, "<html>maintenance</html>")},
+        {"rpc": (200, [])},
+        {"rpc": (200, {"error": "limit"})},
+        {"rpc": (200, [{"id": 0, "error": {"message": "limit reached"}}])},
+        {"age": 3600},  # node is behind
+        {"pool": "0x"},  # wrong network
+        {"pool": observation("btc", 1e-300)},
     ],
 )
-async def test_bad_price_source_is_an_error_not_a_made_up_number(market_replies, reply):
-    market_replies["ETH-USD"] = reply
+async def test_bad_price_source_is_an_error_not_a_made_up_number(market_replies, broken):
+    market_replies.update(broken)
     for call in (market.prices, market.report):
         with pytest.raises(MarketDataError):
             await call()
@@ -63,7 +102,7 @@ async def test_bad_sentiment_source(market_replies, body):
 
 async def test_source_is_called_once_for_parallel_requests(market_replies):
     await asyncio.gather(*[market.prices() for _ in range(50)])
-    assert market_replies["calls"] == 3  # one per asset
+    assert market_replies["calls"] == 2  # latest block and its prices
 
 
 # --- Rate limit ---

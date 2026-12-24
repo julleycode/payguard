@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, Float, Index, Integer, String, Text, TypeDecorator
+from sqlalchemy import BigInteger, Column, DateTime, Float, Index, Integer, String, Text, TypeDecorator
 from sqlalchemy.orm import DeclarativeBase
 
 # Transactions that moved money or are about to. "blocked" and "failed" rows are kept
@@ -48,6 +48,18 @@ class Transaction(Base):
     flagged = Column(Integer, default=0)
 
     __table_args__ = (Index("ix_transactions_sender_timestamp", "sender", "timestamp"),)
+
+
+class OpenSettlement(Base):
+    """What is needed to look up a pending payment on chain (payment_gateway/reconcile.py)."""
+
+    __tablename__ = "open_settlements"
+
+    pid = Column(String(66), primary_key=True)
+    payer = Column(String(42), nullable=False)
+    nonce = Column(String(64), nullable=False)
+    valid_before = Column(BigInteger, nullable=False)
+    asset = Column(String(42), nullable=False)
 
 
 class PolicyViolation(Base):

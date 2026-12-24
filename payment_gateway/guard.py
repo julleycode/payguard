@@ -7,6 +7,8 @@ Flow per payment:
                      Blocked payments are aborted: no handler runs, no money moves.
   2. after_settle  - mark the row "settled" and store the transaction hash.
   3. cancel/failure - mark the row "failed" and release the reserved spend.
+If the outcome of a settlement is unknown, the row stays "pending" until reconcile.py has
+looked it up on chain.
 
 Any internal error denies the payment. Payments of one agent are evaluated one at a time
 (db/locks.py), so parallel requests cannot exceed a cap.
@@ -17,14 +19,15 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select
 from x402 import AbortResult
 
 from agents.orchestrator import PayGuardOrchestrator
 from db.database import async_session
 from db.locks import sender_lock
-from db.models import COUNTED_STATUSES, AgentProfile, Transaction
+from db.models import COUNTED_STATUSES, OpenSettlement, Transaction
 from payment_gateway.monitor import extract_payer_from_payload, normalize_address
+from payment_gateway.reconcile import close_payment
 
 logger = logging.getLogger("payguard.guard")
 
@@ -70,37 +73,24 @@ class PaymentGuard:
 
     async def after_settle(self, context) -> None:
         # The money has moved: a bookkeeping error must not turn into a failed response
+        pid = payment_id(context.payment_payload)
         try:
-            pid = payment_id(context.payment_payload)
-            async with async_session() as session:
-                tx = await self._pending(session, pid)
-                if tx is None:
-                    logger.error("Settled payment %s has no pending row", pid)
-                    return
-                tx.status = "settled"
-                tx.tx_hash = context.result.transaction or pid
-                await session.execute(
-                    update(AgentProfile)
-                    .where(func.lower(AgentProfile.address) == tx.sender.lower())
-                    .values(
-                        total_spent=func.coalesce(AgentProfile.total_spent, 0) + tx.amount_usd,
-                        total_transactions=func.coalesce(AgentProfile.total_transactions, 0) + 1,
-                    )
-                )
-                await session.commit()
+            if not await close_payment(pid, "settled", context.result.transaction):
+                logger.error("Settled payment %s has no pending row", pid)
         except Exception:
             logger.exception("Could not record settlement; row stays pending")
 
     async def on_settle_failure(self, context) -> None:
-        # Without a structured result (timeout, bad gateway) the transfer may still have
-        # gone through, so the row stays pending and keeps counting towards the caps.
-        if context.result is not None:
+        # No result (timeout, bad gateway) or a transaction hash means a transfer may still go
+        # through. The row then stays pending, counts towards the caps, and is closed by
+        # payment_gateway/reconcile.py once the chain has the answer.
+        if context.result is not None and not context.result.transaction:
             await self._release(context)
         else:
             logger.error(
                 "Settlement outcome unknown for %s: %r",
                 payment_id(context.payment_payload),
-                context.error,
+                context.result or context.error,
             )
 
     async def on_canceled(self, context) -> None:
@@ -164,24 +154,29 @@ class PaymentGuard:
                         flagged=0 if evaluation["final_decision"] == "allow" else 1,
                     )
                 )
+                if not blocked:
+                    details = _open_settlement(pid, payer, payload, context.requirements.asset)
+                    if details:
+                        await session.merge(details)
                 await session.commit()
 
         return "payguard_blocked" if blocked else None
 
-    async def _pending(self, session, pid: str) -> Transaction | None:
-        result = await session.execute(
-            select(Transaction)
-            .where(Transaction.tx_hash == pid, Transaction.status == "pending")
-            .limit(1)
-        )
-        return result.scalar_one_or_none()
-
     async def _release(self, context) -> None:
         try:
-            async with async_session() as session:
-                tx = await self._pending(session, payment_id(context.payment_payload))
-                if tx:
-                    tx.status = "failed"
-                    await session.commit()
+            await close_payment(payment_id(context.payment_payload), "failed")
         except Exception:
             logger.exception("Could not release payment; row stays pending")
+
+
+def _open_settlement(pid: str, payer: str, payload, asset: str) -> OpenSettlement | None:
+    auth = payload.payload.get("authorization")
+    if not auth:
+        return None
+    return OpenSettlement(
+        pid=pid,
+        payer=payer,
+        nonce=auth["nonce"].removeprefix("0x"),
+        valid_before=min(int(auth["validBefore"]), 2**62),
+        asset=asset,
+    )

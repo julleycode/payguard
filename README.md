@@ -160,10 +160,24 @@ go through and are flagged.
 4. Put both behind HTTPS. The API allows `RATE_LIMIT_PER_MINUTE` requests per client IP and
    process. Start uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy IP>` so it sees the
    real client address.
-5. Check that the terms of Coinbase and alternative.me allow you to resell their data, or point
-   `PRICE_API_URL` and `SENTIMENT_API_URL` at a source that does.
-6. Back up the database, and watch for `Settlement outcome unknown` in the logs: those rows
-   stay `pending`, count towards the caps, and need a manual check on chain.
+5. Back up the database. Payments whose outcome is unknown stay `pending` and count towards the
+   caps until PayGuard has looked them up on chain, a few minutes later. Outside Base and Base
+   Sepolia this needs `PAYMENT_RPC_URL`.
+
+`python scripts/onchain_check.py` checks real USDC transfers on a local copy of Base Sepolia. It
+needs [Foundry's anvil](https://getfoundry.sh), but no funded wallet.
+
+### Data licences
+
+The paid endpoints only use sources that may be used in a paid service:
+
+- **Prices** are read from Uniswap v3 pools on the public Base blockchain. BTC is the price of
+  cbBTC. Do not switch to an exchange API without checking its terms:
+  [Coinbase's](https://www.coinbase.com/legal/market_data) forbid passing on its data or
+  anything derived from it.
+- **Sentiment** comes from [alternative.me](https://alternative.me/crypto/fear-and-greed-index/),
+  which allows commercial use if the source is named next to the data. Keep the `source` field
+  visible wherever you show it.
 
 Per-agent limits live in `agent_profiles` (`daily_cap`, `max_per_tx`, `status`). Any status other
 than `active` blocks the agent. Agents without a profile get the defaults in `engine/rules.py`.
@@ -180,6 +194,7 @@ payguard/
 │   ├── client.py              # AgentWallet (x402 client)
 │   ├── server.py              # Standalone X402 server
 │   ├── guard.py               # Approves or denies each payment before settlement
+│   ├── reconcile.py           # Looks up unclear payments on chain
 │   └── monitor.py             # Payload helpers
 │
 ├── engine/
@@ -208,9 +223,11 @@ payguard/
 │   └── routes.py              # Dashboard REST API + SSE stream + audit endpoints
 │
 ├── services/
-│   └── market.py              # Price and sentiment sources
+│   ├── market.py              # Price and sentiment sources
+│   └── rpc.py                 # Blockchain node calls
 │
 ├── scripts/
+│   ├── onchain_check.py       # Real USDC transfers on a local copy of Base Sepolia
 │   └── train_model.py         # ML model training pipeline
 │
 ├── simulator/
@@ -251,7 +268,7 @@ inside a transaction can manipulate a model.
 ### Paid (X402-gated)
 | Endpoint | Price | Description |
 |----------|-------|-------------|
-| `GET /api/market-data` | $0.001 | Live BTC, ETH and SOL prices (Coinbase Exchange) |
+| `GET /api/market-data` | $0.001 | Live BTC and ETH prices (Uniswap on Base) |
 | `GET /api/sentiment-analysis` | $0.002 | Crypto Fear \& Greed index (alternative.me) |
 | `POST /api/generate-report` | $0.005 | 24-hour change, range and risk level |
 

@@ -3,12 +3,18 @@
 import asyncio
 import base64
 import json
+import time
 
+import httpx
 import pytest
-from conftest import Wallet, add_profile, add_tx, client_for, rows
+from conftest import Wallet, add_profile, add_tx, client_for, gather, rows
+from sqlalchemy import select
+from x402.http import HTTPFacilitatorClient
 
 import main
 from api.routes import orchestrator
+from db.database import async_session
+from db.models import AgentProfile
 from payment_gateway.monitor import normalize_address
 from services.market import market
 
@@ -224,9 +230,6 @@ async def test_failed_settlement_returns_no_data_and_frees_budget(api, chain, wa
 
 async def test_unknown_settlement_outcome_keeps_budget_reserved(chain, wallet, monkeypatch):
     """After a facilitator timeout the transfer may have happened, so it must still count."""
-    import httpx
-    from x402.http import HTTPFacilitatorClient
-
     async def timeout(*_a, **_k):
         raise httpx.ReadTimeout("facilitator timed out")
 
@@ -237,6 +240,82 @@ async def test_unknown_settlement_outcome_keeps_budget_reserved(chain, wallet, m
         assert r.status_code >= 400 and "btc_usd" not in r.text
         assert (await rows())[0].status == "pending"
         assert (await wallet.pay(api)).status_code == 402
+
+
+async def test_broadcast_but_unconfirmed_payment_keeps_counting(chain, wallet, monkeypatch):
+    """Found on a copy of Base Sepolia: the transfer went through after we gave up on it."""
+    from x402 import SettleResponse
+
+    async def slow_chain(*_a, **_k):
+        return SettleResponse(
+            success=False, error_reason="settlement_pending", transaction="0x" + "ab" * 32,
+            network="eip155:84532",
+        )
+
+    monkeypatch.setattr(HTTPFacilitatorClient, "settle", slow_chain)
+    await add_profile(wallet.address, daily_cap=0.001)
+    async with client_for(main.create_app()) as api:
+        assert (await wallet.pay(api)).status_code == 402
+        assert (await rows())[0].status == "pending"
+        assert (await wallet.pay(api)).status_code == 402
+    assert [r.status for r in await rows()] == ["pending", "blocked"]
+
+
+@pytest.mark.parametrize(
+    "used,expired,status,spent",
+    [
+        (True, False, "settled", 0.001),
+        (True, True, "settled", 0.001),
+        (False, True, "failed", 0),
+        (False, False, "pending", 0),
+    ],
+)
+async def test_unknown_outcome_is_looked_up_on_chain(
+    chain, wallet, monkeypatch, used, expired, status, spent
+):
+    from payment_gateway import reconcile
+
+    async def broken(*_a, **_k):
+        raise httpx.ReadTimeout("timeout")
+
+    async def node(_url, calls):
+        if calls[0][0] == "eth_getBlockByNumber":
+            return [{"timestamp": hex(int(time.time()) + (10_000 if expired else 0))}]
+        return ["0x" + f"{int(used):064x}" for _ in calls]
+
+    monkeypatch.setattr(HTTPFacilitatorClient, "settle", broken)
+    await add_profile(wallet.address)
+    async with client_for(main.create_app()) as api:
+        await wallet.pay(api)
+    monkeypatch.setattr(reconcile.rpc, "batch", node)
+    assert await reconcile.reconcile("node") == 0  # too recent, may still be settling
+
+    monkeypatch.setattr(reconcile, "INTERVAL", 0)
+    closed = await gather(*[reconcile.reconcile("node") for _ in range(5)])  # five processes
+    assert sum(closed) == (0 if status == "pending" else 1)
+    assert [r.status for r in await rows()] == [status]
+    async with async_session() as session:
+        profile = (await session.execute(select(AgentProfile))).scalar_one()
+    assert profile.total_spent == pytest.approx(spent)
+
+
+async def test_wrong_node_closes_nothing(chain, wallet, monkeypatch):
+    from payment_gateway import reconcile
+
+    async def broken(*_a, **_k):
+        raise httpx.ReadTimeout("timeout")
+
+    async def node(_url, calls):
+        return [{"timestamp": hex(2**40)}] if calls[0][0] != "eth_call" else ["0x"]
+
+    monkeypatch.setattr(HTTPFacilitatorClient, "settle", broken)
+    monkeypatch.setattr(reconcile, "INTERVAL", 0)
+    async with client_for(main.create_app()) as api:
+        await wallet.pay(api)
+    monkeypatch.setattr(reconcile.rpc, "batch", node)
+    with pytest.raises(reconcile.rpc.RpcError):
+        await reconcile.reconcile("node")
+    assert (await rows())[0].status == "pending"
 
 
 async def test_handler_crash_does_not_charge(chain, wallet, monkeypatch):
@@ -251,7 +330,7 @@ async def test_handler_crash_does_not_charge(chain, wallet, monkeypatch):
 
 
 async def test_no_charge_when_market_source_is_down(api, chain, wallet, market_replies):
-    market_replies["BTC-USD"] = (500, {})
+    market_replies["rpc"] = (500, "")
     r = await wallet.pay(api)
     assert r.status_code == 503 and "not charged" in r.text
     assert not chain.settled

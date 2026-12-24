@@ -3,6 +3,7 @@ PayGuard — AI-powered compliance layer for autonomous agent payments.
 Unified server: X402-gated endpoints + PayGuard pipeline + dashboard API.
 """
 
+import asyncio
 import logging
 import os
 import sys
@@ -36,7 +37,9 @@ from api.routes import router as dashboard_router
 from db.database import async_session, init_db
 from db.locks import single_server
 from payment_gateway.guard import PaymentGuard, payment_id
+from payment_gateway.reconcile import reconciling
 from payment_gateway.testnet import TestnetFacilitatorClient
+from services.market import market
 
 load_dotenv()
 
@@ -89,10 +92,16 @@ async def lifespan(_app: FastAPI):
     check_config()
     async with single_server(), listening():
         await init_db()
-        print(f"PayGuard started. X402={'testnet' if TESTNET_MODE else 'live'} | Network={NETWORK}")
-        print(f"Server wallet: {SERVER_ADDRESS}")
-        print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
-        yield
+        async with reconciling(NETWORK):
+            mode = "testnet" if TESTNET_MODE else "live"
+            print(f"PayGuard started. X402={mode} | Network={NETWORK}")
+            print(f"Server wallet: {SERVER_ADDRESS}")
+            print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
+            # The first report loads 24 hours of prices, which takes some seconds
+            warm_up = asyncio.create_task(market.report())
+            warm_up.add_done_callback(lambda t: t.cancelled() or t.exception())
+            yield
+            warm_up.cancel()
 
 
 def create_app() -> FastAPI:

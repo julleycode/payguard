@@ -53,6 +53,7 @@ from api.routes import orchestrator
 from db.database import async_session, engine
 from db.locks import lock_engine
 from db.models import AgentProfile, Base, Transaction
+from services import rpc
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -105,6 +106,8 @@ def market_replies(monkeypatch):
     real = httpx.AsyncClient
     monkeypatch.setattr(market_module.market, "_cache", {})
     monkeypatch.setattr(market_module.market, "_locks", {})
+    monkeypatch.setattr(market_module.market, "_history", {})
+    monkeypatch.setattr(market_module, "HISTORY_PAUSE", 0)
 
     class Client(real):
         def __init__(self, **kwargs):
@@ -113,6 +116,8 @@ def market_replies(monkeypatch):
 
     fake_httpx = type("httpx", (), {"AsyncClient": Client, "HTTPError": httpx.HTTPError})
     monkeypatch.setattr(market_module, "httpx", fake_httpx)
+    monkeypatch.setattr(rpc, "httpx", fake_httpx)
+    monkeypatch.setattr(rpc, "RETRY_WAITS", (0, 0, 0))
     return replies
 
 
