@@ -8,22 +8,21 @@ Flow per payment:
   2. after_settle  - mark the row "settled" and store the transaction hash.
   3. cancel/failure - mark the row "failed" and release the reserved spend.
 
-Any internal error denies the payment. The per-agent lock is in-process, so run a single
-server process (see README, "Running in production").
+Any internal error denies the payment. Payments of one agent are evaluated one at a time
+(db/locks.py), so parallel requests cannot exceed a cap.
 """
 
-import asyncio
 import hashlib
 import json
 import logging
 from datetime import datetime, timezone
-from weakref import WeakValueDictionary
 
 from sqlalchemy import func, select, update
 from x402 import AbortResult
 
 from agents.orchestrator import PayGuardOrchestrator
 from db.database import async_session
+from db.locks import sender_lock
 from db.models import COUNTED_STATUSES, AgentProfile, Transaction
 from payment_gateway.monitor import extract_payer_from_payload, normalize_address
 
@@ -49,7 +48,6 @@ class PaymentGuard:
     def __init__(self, orchestrator: PayGuardOrchestrator, network: str):
         self.orchestrator = orchestrator
         self.network = network
-        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def register(self, resource_server) -> None:
         resource_server.on_after_verify(self.after_verify)
@@ -133,8 +131,7 @@ class PaymentGuard:
             "network": self.network,
         }
 
-        lock = self._locks.setdefault(payer, asyncio.Lock())
-        async with lock:
+        async with sender_lock(payer):
             async with async_session() as session:
                 seen = await session.execute(
                     select(Transaction.id)

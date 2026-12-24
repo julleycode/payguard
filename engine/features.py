@@ -1,107 +1,94 @@
 """Feature extraction for ML anomaly detection."""
 
+import math
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from db.database import async_session
 from db.models import COUNTED_STATUSES, Transaction
 
+# Inputs of the ML model. They leave out how old an agent is and what its
+# endpoints cost. New endpoints and off-hours are handled by the statistical layer.
 FEATURE_NAMES = [
     "velocity_1h",
     "velocity_15m",
     "velocity_5m",
-    "amount_usd",
+    "velocity_vs_baseline",
     "amount_ratio",
     "amount_vs_max",
-    "total_tx_history",
-    "endpoint_frequency",
-    "unique_endpoints",
-    "is_new_endpoint",
-    "hour_of_day",
-    "day_of_week",
-    "is_off_hours",
 ]
+
+BASELINE_DAYS = 7
 
 
 class FeatureExtractor:
     async def extract(self, tx_data: dict) -> dict:
+        """Describe a payment using only what was known just before it."""
         sender = tx_data["sender"]
         endpoint = tx_data["endpoint"]
         amount = tx_data["amount_usd"]
-        ts = tx_data.get("timestamp", datetime.now(timezone.utc))
+        ts = tx_data.get("timestamp") or datetime.now(timezone.utc)
         if isinstance(ts, str):
             ts = datetime.fromisoformat(ts)
-        if isinstance(ts, datetime) and ts.tzinfo is not None:
-            ts = ts.astimezone(timezone.utc)
+        ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
 
-        ref_time = ts if isinstance(ts, datetime) else datetime.now(timezone.utc)
+        def since(**delta):
+            return func.count(case((Transaction.timestamp >= ts - timedelta(**delta), 1)))
 
+        past = (
+            Transaction.sender == sender,
+            Transaction.status.in_(COUNTED_STATUSES),
+            Transaction.timestamp < ts,
+        )
         async with async_session() as session:
-            counts = {}
-            for label, hours in [("1h", 1), ("15m", 0.25), ("5m", 1 / 12)]:
-                cutoff = ref_time - timedelta(hours=hours)
-                result = await session.execute(
-                    select(func.count(Transaction.id)).where(
-                        Transaction.sender == sender,
-                        Transaction.status.in_(COUNTED_STATUSES),
-                        Transaction.timestamp >= cutoff,
-                        Transaction.timestamp <= ref_time,
-                    )
-                )
-                counts[f"velocity_{label}"] = int(result.scalar())
+            result = await session.execute(
+                select(
+                    since(hours=1),
+                    since(minutes=15),
+                    since(minutes=5),
+                    since(days=BASELINE_DAYS),
+                    func.count(Transaction.id),
+                    func.count(func.distinct(Transaction.endpoint)),
+                    func.min(Transaction.timestamp),
+                ).where(*past)
+            )
+            v1h, v15m, v5m, week, total_tx, unique_endpoints, first_seen = result.one()
 
             result = await session.execute(
                 select(
+                    func.count(Transaction.id),
                     func.avg(Transaction.amount_usd),
                     func.max(Transaction.amount_usd),
-                    func.count(Transaction.id),
-                ).where(
-                    Transaction.sender == sender,
-                    Transaction.status.in_(COUNTED_STATUSES),
-                )
+                ).where(*past, Transaction.endpoint == endpoint)
             )
-            row = result.one()
-            avg_amount = float(row[0] or 0)
-            max_amount = float(row[1] or 0)
-            total_tx = int(row[2] or 0)
+            endpoint_count, avg_amount, max_amount = result.one()
 
-            result = await session.execute(
-                select(func.count(Transaction.id)).where(
-                    Transaction.sender == sender,
-                    Transaction.status.in_(COUNTED_STATUSES),
-                    Transaction.endpoint == endpoint,
-                )
-            )
-            endpoint_count = int(result.scalar())
-
-            result = await session.execute(
-                select(func.count(func.distinct(Transaction.endpoint))).where(
-                    Transaction.sender == sender,
-                    Transaction.status.in_(COUNTED_STATUSES),
-                )
-            )
-            unique_endpoints = int(result.scalar())
-
-        hour = ts.hour if isinstance(ts, datetime) else 12
-        day_of_week = ts.weekday() if isinstance(ts, datetime) else 0
+        # Usual calls per hour, over the time this agent has actually existed. The floor of
+        # one per hour keeps a few calls from a quiet agent from looking like a burst.
+        hours_known = 0.0
+        if first_seen is not None:
+            hours_known = min((ts - first_seen).total_seconds() / 3600, BASELINE_DAYS * 24)
+        usual = max((week - v1h) / max(hours_known - 1, 1), 1.0)
 
         return {
-            "velocity_1h": counts["velocity_1h"],
-            "velocity_15m": counts["velocity_15m"],
-            "velocity_5m": counts["velocity_5m"],
+            "velocity_1h": v1h,
+            "velocity_15m": v15m,
+            "velocity_5m": v5m,
+            "velocity_vs_baseline": v1h / usual,
             "amount_usd": amount,
-            "amount_ratio": amount / avg_amount if avg_amount > 0 else 1.0,
-            "amount_vs_max": amount / max_amount if max_amount > 0 else 1.0,
+            "amount_ratio": amount / avg_amount if avg_amount else 1.0,
+            "amount_vs_max": amount / max_amount if max_amount else 1.0,
             "total_tx_history": total_tx,
             "endpoint_frequency": endpoint_count,
             "unique_endpoints": unique_endpoints,
             "is_new_endpoint": 1 if endpoint_count == 0 else 0,
-            "hour_of_day": hour,
-            "day_of_week": day_of_week,
-            "is_off_hours": 1 if (hour >= 22 or hour < 6) else 0,
+            "hour_of_day": ts.hour,
+            "day_of_week": ts.weekday(),
+            "is_off_hours": 1 if (ts.hour >= 22 or ts.hour < 6) else 0,
         }
 
 
 def features_to_vector(features: dict) -> list[float]:
-    return [float(features.get(f, 0)) for f in FEATURE_NAMES]
+    """Model input. Log scale, because a 50x jump matters and 1.0x vs 1.1x does not."""
+    return [math.log1p(float(features[name])) for name in FEATURE_NAMES]

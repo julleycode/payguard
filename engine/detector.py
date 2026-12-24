@@ -34,6 +34,8 @@ class AnomalyDetector:
         "amount_zscore": 3.0,
         "new_endpoint_penalty": 0.3,
         "off_hours_penalty": 0.15,
+        "velocity_max_score": 0.75,
+        "ml_max_score": 0.75,
         "review_threshold": 0.5,
         "freeze_threshold": 0.8,
     }
@@ -73,7 +75,9 @@ class AnomalyDetector:
             stat_flags.append(f"possible_loop:{loop_score:.2f}")
             stat_scores.append(loop_score)
 
-        stat_score = min(1.0, sum(stat_scores) / max(len(stat_scores), 1))
+        # The strongest signal decides. Averaging would let a weak extra flag, such as
+        # off-hours, lower the score of a serious one.
+        stat_score = max(stat_scores, default=0.0)
         if len(stat_scores) > 2:
             stat_score = min(1.0, stat_score * 1.3)
 
@@ -81,10 +85,9 @@ class AnomalyDetector:
         features = await self.feature_extractor.extract(tx_data)
         ml_score = self.ml_scorer.score(features)
 
-        if ml_score >= 0:
-            final_score = 0.4 * stat_score + 0.6 * ml_score
-        else:
-            final_score = stat_score
+        # The model can send a payment to review but not block it alone: it is trained on
+        # synthetic traffic, and blocking needs a reason that can be explained.
+        final_score = max(stat_score, min(ml_score, self.THRESHOLDS["ml_max_score"]))
 
         all_flags = list(stat_flags)
         if ml_score >= 0.5:
@@ -149,7 +152,8 @@ class AnomalyDetector:
 
         ratio = recent_count / hourly_avg
         if ratio > self.THRESHOLDS["velocity_zscore"]:
-            return min(1.0, (ratio - 1) / 5)
+            # Busier than usual is worth a look; loops and hard caps do the blocking
+            return min(self.THRESHOLDS["velocity_max_score"], (ratio - 1) / 5)
         return 0.0
 
     async def _amount_anomaly(self, tx_data: dict) -> float:

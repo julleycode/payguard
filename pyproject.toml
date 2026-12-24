@@ -28,13 +28,14 @@ dev = [
 ]
 # Kept so existing `.[ml]` installs still work; these are core dependencies now.
 ml = []
+postgres = ["asyncpg>=0.29.0"]
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["agents", "api", "db", "engine", "payment_gateway", "scripts", "simulator"]
+packages = ["agents", "api", "db", "engine", "payment_gateway", "scripts", "services", "simulator"]
 py-modules = ["main"]
 
 [tool.pytest.ini_options]

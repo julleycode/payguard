@@ -21,7 +21,9 @@ def _free_port() -> int:
 # .env must never leak into a test run.
 FACILITATOR_PORT = _free_port()
 os.environ.update(
-    DATABASE_URL=f"sqlite+aiosqlite:///{tempfile.mkdtemp()}/test.db",
+    # Set TEST_DATABASE_URL to run on PostgreSQL. Its tables are dropped!
+    DATABASE_URL=os.getenv("TEST_DATABASE_URL")
+    or f"sqlite+aiosqlite:///{tempfile.mkdtemp()}/test.db",
     FACILITATOR_URL=f"http://127.0.0.1:{FACILITATOR_PORT}",
     SERVER_EVM_ADDRESS="0x000000000000000000000000000000000000dEaD",
     NETWORK="eip155:84532",
@@ -29,6 +31,7 @@ os.environ.update(
     PAYGUARD_API_KEY="test-key",
     LLM_API_URL="",
     LLM_API_KEY="",
+    RATE_LIMIT_PER_MINUTE="0",
     CORS_ORIGINS="http://localhost:3001",
 )
 
@@ -37,6 +40,7 @@ import pytest
 import uvicorn
 from eth_account import Account
 from fake_facilitator import app as facilitator_app
+from fake_market import handler as market_handler
 from sqlalchemy import select
 from x402 import x402Client
 from x402.http import x402HTTPClient
@@ -44,8 +48,10 @@ from x402.mechanisms.evm import EthAccountSigner
 from x402.mechanisms.evm.exact.register import register_exact_evm_client
 
 import main
+import services.market as market_module
 from api.routes import orchestrator
 from db.database import async_session, engine
+from db.locks import lock_engine
 from db.models import AgentProfile, Base, Transaction
 
 
@@ -82,12 +88,32 @@ async def _clean_db():
         await conn.run_sync(Base.metadata.create_all)
     yield
     await engine.dispose()
+    if lock_engine:
+        await lock_engine.dispose()
 
 
 @pytest.fixture(autouse=True)
 def _no_ml(monkeypatch):
     """Rules only by default, so results do not depend on a locally trained model."""
     monkeypatch.setattr(orchestrator.anomaly_detector.ml_scorer, "loaded", False)
+
+
+@pytest.fixture(autouse=True)
+def market_replies(monkeypatch):
+    """Canned upstream replies. Tests change this dict to break a source."""
+    replies = {}
+    real = httpx.AsyncClient
+    monkeypatch.setattr(market_module.market, "_cache", {})
+    monkeypatch.setattr(market_module.market, "_locks", {})
+
+    class Client(real):
+        def __init__(self, **kwargs):
+            transport = httpx.MockTransport(lambda request: market_handler(request, replies))
+            super().__init__(transport=transport, **kwargs)
+
+    fake_httpx = type("httpx", (), {"AsyncClient": Client, "HTTPError": httpx.HTTPError})
+    monkeypatch.setattr(market_module, "httpx", fake_httpx)
+    return replies
 
 
 def client_for(app, **kwargs) -> httpx.AsyncClient:

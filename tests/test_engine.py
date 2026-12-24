@@ -223,6 +223,25 @@ async def test_manipulated_llm_cannot_approve_a_blocked_payment(monkeypatch):
     assert (await PayGuardOrchestrator().evaluate_transaction(evil))["final_decision"] == "block"
 
 
+async def test_llm_cannot_talk_down_a_runaway_loop(monkeypatch, detector):
+    """Seen with a real Llama 3.1 8B: it rated 180 calls an hour as "slightly above average"."""
+    lenient = {**GOOD, "risk_level": "low", "recommended_action": "allow"}
+    fake_llm(monkeypatch, json.dumps(lenient))
+    detector.llm_analyzer = LLMAnalyzer()
+    await add_tx("0xA", 40, amount_usd=0.01, timestamp=NOW - timedelta(days=2))
+    await add_tx("0xA", 35, amount_usd=0.01, timestamp=datetime.now(timezone.utc))
+    result = await detector.score(tx(timestamp=datetime.now(timezone.utc) + timedelta(seconds=1)))
+    assert result.recommendation == "freeze"
+    assert result.llm_analysis["raised_by_rules"]
+
+
+async def test_llm_cannot_whitewash_an_audit(monkeypatch):
+    await add_tx("0xA", 20, flagged=1)
+    fake_llm(monkeypatch, '{"risk_level": "low", "summary": "ok", "recommendations": []}')
+    result = await AuditorAgent().run_system_audit()
+    assert result["analysis"]["risk_level"] == "high"
+
+
 @pytest.mark.parametrize("reply", ["[]", '{"risk_level": "low", "summary": {"a": 1}}', "oops"])
 async def test_audit_survives_bad_llm(monkeypatch, reply):
     fake_llm(monkeypatch, reply)
@@ -260,7 +279,7 @@ def test_startup_config(monkeypatch, address, testnet, network, key, problem):
 
 def test_dotenv_file_is_used(tmp_path):
     """Settings are read at import, so .env has to be loaded before that."""
-    for name in ("main.py", "agents", "api", "db", "engine", "payment_gateway"):
+    for name in ("main.py", "agents", "api", "db", "engine", "payment_gateway", "services"):
         (tmp_path / name).symlink_to(ROOT / name)
     # python-dotenv searches upwards from the calling file, which symlinks keep in tmp_path
     (tmp_path / ".env").write_text(

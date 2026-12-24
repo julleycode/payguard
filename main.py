@@ -5,10 +5,8 @@ Unified server: X402-gated endpoints + PayGuard pipeline + dashboard API.
 
 import logging
 import os
-import random
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -30,9 +28,13 @@ from x402.http import HTTPFacilitatorClient
 from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 
+from api.events import listening
+from api.paid import router as paid_router
+from api.rate_limit import RateLimitMiddleware
 from api.routes import orchestrator
 from api.routes import router as dashboard_router
 from db.database import async_session, init_db
+from db.locks import single_server
 from payment_gateway.guard import PaymentGuard, payment_id
 from payment_gateway.testnet import TestnetFacilitatorClient
 
@@ -44,6 +46,7 @@ FACILITATOR_URL = os.getenv("FACILITATOR_URL", "https://x402.org/facilitator")
 SERVER_ADDRESS = os.getenv("SERVER_EVM_ADDRESS")
 NETWORK = os.getenv("NETWORK", "eip155:84532")
 TESTNET_MODE = os.getenv("TESTNET_MODE", "true").lower() == "true"
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "300"))
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:3001")
 
 ROUTE_CONFIG = {
@@ -84,11 +87,12 @@ def check_config() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     check_config()
-    await init_db()
-    print(f"PayGuard started. X402={'testnet' if TESTNET_MODE else 'live'} | Network={NETWORK}")
-    print(f"Server wallet: {SERVER_ADDRESS}")
-    print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
-    yield
+    async with single_server(), listening():
+        await init_db()
+        print(f"PayGuard started. X402={'testnet' if TESTNET_MODE else 'live'} | Network={NETWORK}")
+        print(f"Server wallet: {SERVER_ADDRESS}")
+        print(f"Paid endpoints: {list(ROUTE_CONFIG.keys())}")
+        yield
 
 
 def create_app() -> FastAPI:
@@ -123,41 +127,8 @@ def create_app() -> FastAPI:
     # --- PayGuard: approves or denies every verified payment before it settles ---
     PaymentGuard(orchestrator, NETWORK).register(resource_server)
 
-    # --- X402-gated business endpoints ---
-
-    @app.get("/api/market-data")
-    async def get_market_data():
-        return {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "btc_usd": round(68000 + random.uniform(-500, 500), 2),
-            "eth_usd": round(3800 + random.uniform(-50, 50), 2),
-            "sol_usd": round(180 + random.uniform(-5, 5), 2),
-            "source": "payguard-market-feed",
-        }
-
-    @app.get("/api/sentiment-analysis")
-    async def get_sentiment():
-        return {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "overall": random.choice(["bullish", "bearish", "neutral"]),
-            "confidence": round(random.uniform(0.6, 0.95), 2),
-            "signals": {
-                "social": random.choice(["positive", "negative", "mixed"]),
-                "volume": random.choice(["high", "normal", "low"]),
-                "whale_activity": random.choice(["detected", "none"]),
-            },
-        }
-
-    @app.post("/api/generate-report")
-    async def generate_report():
-        return {
-            "report_id": f"RPT-{random.randint(10000, 99999)}",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "summary": "Market conditions stable. Recommend hold positions.",
-            "risk_level": random.choice(["low", "medium", "high"]),
-        }
-
     # --- Dashboard + health ---
+    app.include_router(paid_router)
     app.include_router(dashboard_router)
 
     @app.get("/")
@@ -193,6 +164,7 @@ def create_app() -> FastAPI:
 
     # --- Middleware (last added = outermost) ---
     app.add_middleware(PaymentMiddlewareASGI, routes=ROUTE_CONFIG, server=resource_server)
+    app.add_middleware(RateLimitMiddleware, per_minute=RATE_LIMIT_PER_MINUTE)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[o.strip() for o in CORS_ORIGINS.split(",") if o.strip()],

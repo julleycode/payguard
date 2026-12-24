@@ -10,6 +10,7 @@ from conftest import Wallet, add_profile, add_tx, client_for, rows
 import main
 from api.routes import orchestrator
 from payment_gateway.monitor import normalize_address
+from services.market import market
 
 pytestmark = pytest.mark.filterwarnings("ignore")
 
@@ -239,14 +240,24 @@ async def test_unknown_settlement_outcome_keeps_budget_reserved(chain, wallet, m
 
 
 async def test_handler_crash_does_not_charge(chain, wallet, monkeypatch):
-    def boom(*_):
-        raise RuntimeError("feed down")
+    async def boom(*_):
+        raise RuntimeError("bug")
 
-    monkeypatch.setattr(main.random, "uniform", boom)
+    monkeypatch.setattr(market, "prices", boom)
     async with client_for(main.create_app()) as api:
         assert (await wallet.pay(api)).status_code == 500
     assert not chain.settled
     assert (await rows())[0].status == "failed"
+
+
+async def test_no_charge_when_market_source_is_down(api, chain, wallet, market_replies):
+    market_replies["BTC-USD"] = (500, {})
+    r = await wallet.pay(api)
+    assert r.status_code == 503 and "not charged" in r.text
+    assert not chain.settled
+    market_replies.clear()
+    assert (await wallet.pay(api)).status_code == 200
+    assert len(chain.settled) == 1
 
 
 # --- Testnet mode: settlement is skipped ---

@@ -6,7 +6,6 @@ Tests the full X402 payment flow on Base Sepolia testnet.
 import asyncio
 import os
 import sys
-import signal
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -38,7 +37,7 @@ async def main():
     agent = AgentWallet(name="data-fetcher")
     print(f"\nAgent: {agent.name}")
     print(f"Wallet: {agent.address}")
-    print(f"Network: Base Sepolia (eip155:84532)")
+    print("Network: Base Sepolia (eip155:84532)")
 
     base_url = "http://127.0.0.1:8001"
 

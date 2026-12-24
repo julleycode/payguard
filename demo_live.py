@@ -97,7 +97,6 @@ async def main():
             quick = True
 
     if not quick:
-        from db.database import init_db
         from main import app
         from simulator.tx_generator import generate_normal_history, seed_agents
 
@@ -110,8 +109,8 @@ async def main():
     banner("PayGuard — AI Agent Payment Security Demo")
     # ================================================================
 
-    info(f"Network: Base Sepolia (eip155:84532)")
-    info(f"Protocol: X402 (HTTP 402 Payment Required)")
+    info("Network: Base Sepolia (eip155:84532)")
+    info("Protocol: X402 (HTTP 402 Payment Required)")
     info(f"Server: {BASE}")
 
     if not quick:
@@ -182,7 +181,7 @@ async def main():
     step("1.4", "Sentiment analysis WITH X402 payment")
     r = await agent.call_api(f"{BASE}/api/sentiment-analysis")
     if r["status_code"] == 200:
-        ok(f"Payment settled — {r['data']['overall']} sentiment (confidence={r['data']['confidence']})")
+        ok(f"Payment settled — {r['data']['overall']} sentiment (index {r['data']['fear_greed_index']}/100)")
 
     await asyncio.sleep(1)
 
@@ -191,7 +190,7 @@ async def main():
     # ================================================================
 
     info("Layer 1: Statistical baseline (velocity, amount, endpoint novelty)")
-    info("Layer 2: Isolation Forest ML model (200 trees, 13 features)")
+    info("Layer 2: Isolation Forest ML model (200 trees, 6 features)")
     info("Layer 3: LLM deep analysis (Llama 3.1 on AMD MI300X)")
 
     # 2.1 Normal transaction evaluation

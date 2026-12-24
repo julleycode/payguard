@@ -10,7 +10,13 @@ from sqlalchemy import case, desc, func, select
 
 from db.database import async_session
 from db.models import COUNTED_STATUSES, AgentProfile, AuditReport, PolicyViolation, Transaction
-from engine.llm_analyzer import LLMAnalyzer, logger, parse_llm_json
+from engine.llm_analyzer import (
+    LLM_AUDIT_TIMEOUT,
+    RISK_LEVELS,
+    LLMAnalyzer,
+    logger,
+    parse_llm_json,
+)
 
 # Blocked and failed payments moved no money
 SPENT = case((Transaction.status.in_(COUNTED_STATUSES), Transaction.amount_usd), else_=0.0)
@@ -254,7 +260,7 @@ class AuditorAgent:
                         headers["Authorization"] = f"Bearer {LLM_API_KEY}"
 
                     prompt = AUDIT_PROMPT.format(data=data)
-                    async with httpx.AsyncClient(timeout=30) as client:
+                    async with httpx.AsyncClient(timeout=LLM_AUDIT_TIMEOUT) as client:
                         resp = await client.post(
                             f"{LLM_API_URL}/v1/chat/completions",
                             headers=headers,
@@ -275,6 +281,10 @@ class AuditorAgent:
                             result.get("recommendations", []), list
                         ):
                             raise ValueError("LLM audit does not match the expected schema")
+                        result["model"] = self.llm.model
+                        floor = self._mock_audit(data)["risk_level"]
+                        if RISK_LEVELS.index(floor) > RISK_LEVELS.index(result["risk_level"]):
+                            result["risk_level"] = floor
                         return result
             except Exception as e:
                 logger.warning("LLM audit failed, using deterministic rules: %r", e)

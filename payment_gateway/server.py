@@ -1,13 +1,11 @@
 """
-X402-gated API server. Mock business endpoints that require micropayments.
+X402-gated API server. Business endpoints that require micropayments.
 Agents must pay USDC via X402 to access these endpoints.
 
 X402 only: payments here are NOT checked by PayGuard. Use main.py for that.
 """
 
 import os
-import random
-from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -21,6 +19,7 @@ from x402.http import HTTPFacilitatorClient
 from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 
+from api.paid import router as paid_router
 from payment_gateway.guard import payment_id
 from payment_gateway.testnet import TestnetFacilitatorClient
 
@@ -88,37 +87,7 @@ def create_x402_app() -> FastAPI:
 
     app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=resource_server)
 
-    @app.get("/api/market-data")
-    async def get_market_data():
-        return {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "btc_usd": 68000 + random.uniform(-500, 500),
-            "eth_usd": 3800 + random.uniform(-50, 50),
-            "sol_usd": 180 + random.uniform(-5, 5),
-            "source": "payguard-market-feed",
-        }
-
-    @app.get("/api/sentiment-analysis")
-    async def get_sentiment():
-        return {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "overall": random.choice(["bullish", "bearish", "neutral"]),
-            "confidence": round(random.uniform(0.6, 0.95), 2),
-            "signals": {
-                "social": random.choice(["positive", "negative", "mixed"]),
-                "volume": random.choice(["high", "normal", "low"]),
-                "whale_activity": random.choice(["detected", "none"]),
-            },
-        }
-
-    @app.post("/api/generate-report")
-    async def generate_report():
-        return {
-            "report_id": f"RPT-{random.randint(10000, 99999)}",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "summary": "Market conditions stable. Recommend hold positions.",
-            "risk_level": random.choice(["low", "medium", "high"]),
-        }
+    app.include_router(paid_router)
 
     @app.get("/health")
     async def health():

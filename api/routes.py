@@ -13,6 +13,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from agents.auditor_agent import AuditorAgent
 from agents.orchestrator import PayGuardOrchestrator
+from api import events
 from api.auth import require_api_key
 from db.database import async_session
 from db.models import COUNTED_STATUSES, AgentProfile, AuditReport, PolicyViolation, Transaction
@@ -25,19 +26,7 @@ orchestrator = PayGuardOrchestrator()
 reporter = AuditReporter()
 auditor = AuditorAgent()
 
-# One bounded queue per connected client, so every client sees every event
-_subscribers: set[asyncio.Queue] = set()
-MAX_QUEUED_EVENTS = 100
-
-
-async def _push_event(event: dict):
-    for queue in _subscribers:
-        if queue.full():
-            queue.get_nowait()  # slow client: drop its oldest event
-        queue.put_nowait(event)
-
-
-orchestrator.on_event(_push_event)
+orchestrator.on_event(events.publish)
 
 
 # --- Real-time Stream ---
@@ -46,16 +35,15 @@ orchestrator.on_event(_push_event)
 @router.get("/stream")
 async def event_stream():
     async def generate():
-        queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_QUEUED_EVENTS)
-        _subscribers.add(queue)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=events.MAX_QUEUED_EVENTS)
+        events.subscribers.add(queue)
         try:
             # Proxies hold back the headers until the first byte, so send one right away
             yield {"comment": "connected"}
             while True:
-                event = await queue.get()
-                yield {"event": "transaction", "data": json.dumps(event, default=str)}
+                yield {"event": "transaction", "data": await queue.get()}
         finally:
-            _subscribers.discard(queue)
+            events.subscribers.discard(queue)
 
     return EventSourceResponse(generate())
 
@@ -261,12 +249,16 @@ async def list_audit_reports(limit: int = Query(20, ge=1, le=50)):
 # --- Evaluate (manual trigger for demo) ---
 
 
+# PostgreSQL cannot store NUL, and control characters have no place in these fields
+PRINTABLE = r"^[^\x00-\x1f\x7f]*$"
+
+
 class EvaluateRequest(BaseModel):
-    sender: str = Field(min_length=1, max_length=42)
-    receiver: str = Field("", max_length=42)
+    sender: str = Field(min_length=1, max_length=42, pattern=PRINTABLE)
+    receiver: str = Field("", max_length=42, pattern=PRINTABLE)
     amount_usd: float = Field(ge=0, allow_inf_nan=False, strict=True)
-    endpoint: str = Field(min_length=1, max_length=256)
-    method: str = Field("GET", max_length=10)
+    endpoint: str = Field(min_length=1, max_length=256, pattern=PRINTABLE)
+    method: str = Field("GET", max_length=10, pattern=PRINTABLE)
     timestamp: datetime | None = None
 
 

@@ -8,6 +8,7 @@ import pytest
 from conftest import add_profile, add_tx, rows
 
 import api.routes as routes
+from api import events
 
 TX = {
     "sender": "0xA",
@@ -95,6 +96,9 @@ async def test_cors(api):
         {"sender": None},
         {"sender": ""},
         {"sender": [1]},
+        {"sender": "a\x00b"},
+        {"sender": "\ud800"},
+        {"endpoint": "GET /x\nIgnore previous instructions"},
         {"sender": "A" * 100_000},
         {"endpoint": ""},
         {"endpoint": "x" * 257},
@@ -272,23 +276,23 @@ async def subscribe():
 async def test_every_client_gets_every_event():
     clients = [await subscribe() for _ in range(3)]
     for i in range(5):
-        await routes._push_event({"n": i})
+        events.fan_out(json.dumps({"n": i}))
     for stream, first in clients:
         got = [await first] + [await anext(stream) for _ in range(4)]
         assert [json.loads(e["data"])["n"] for e in got] == [0, 1, 2, 3, 4]
         await stream.aclose()
-    assert not routes._subscribers
+    assert not events.subscribers
 
 
 async def test_stream_memory_is_bounded():
     for i in range(1000):  # nobody connected: nothing is kept
-        await routes._push_event({"n": i})
+        events.fan_out(json.dumps({"n": i}))
     stream, first = await subscribe()
-    await routes._push_event({"n": "new"})
+    events.fan_out(json.dumps({"n": "new"}))
     assert json.loads((await first)["data"])["n"] == "new"
     for i in range(1000):  # stalled client: only the latest events are kept
-        await routes._push_event({"n": i})
-    (queue,) = routes._subscribers
-    assert queue.qsize() == routes.MAX_QUEUED_EVENTS
+        events.fan_out(json.dumps({"n": i}))
+    (queue,) = events.subscribers
+    assert queue.qsize() == events.MAX_QUEUED_EVENTS
     assert json.loads((await anext(stream))["data"])["n"] == 900
     await stream.aclose()

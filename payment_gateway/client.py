@@ -112,7 +112,7 @@ async def e2e_test():
     if result["data"]:
         print(f"  Data: {result['data']}")
     if result["payment"]["settled"]:
-        print(f"  Payment settled: True")
+        print("  Payment settled: True")
         print(f"  TX hash: {result['payment']['tx_hash']}")
     if result.get("error"):
         print(f"  Error: {result['error'][:200]}")
