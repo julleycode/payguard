@@ -12,6 +12,7 @@ own cap, which is the safe side.)
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -19,10 +20,10 @@ from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 from eth_abi import encode
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from db.database import async_session
-from db.models import AgentProfile, OpenSettlement, Transaction
+from db.models import AgentProfile, OpenSettlement, OpenTransaction, Transaction
 from services import rpc
 
 load_dotenv()
@@ -35,7 +36,14 @@ PUBLIC_RPC = {
     "eip155:8453": "https://mainnet.base.org",
     "eip155:84532": "https://sepolia.base.org",
 }
+LAG_MARGIN = 60  # seconds; the state may come from a node behind the one that gave the time
 AUTHORIZATION_STATE = "0xe94a0102"  # authorizationState(address,bytes32)
+
+
+def payment_key(payer: str, nonce: str) -> str:
+    """Stable ID of a signed USDC payment, however its parts are spelled."""
+    key = f"{payer}:0x{nonce.lower().removeprefix('0x')}".lower()
+    return "0x" + hashlib.sha256(key.encode()).hexdigest()
 
 
 async def close_payment(pid: str, status: str, tx_hash: str | None = None) -> bool:
@@ -65,7 +73,8 @@ async def close_payment(pid: str, status: str, tx_hash: str | None = None) -> bo
                     total_transactions=func.coalesce(AgentProfile.total_transactions, 0) + 1,
                 )
             )
-        await session.execute(OpenSettlement.__table__.delete().where(OpenSettlement.pid == pid))
+        await session.execute(delete(OpenSettlement).where(OpenSettlement.pid == pid))
+        await session.execute(delete(OpenTransaction).where(OpenTransaction.tx_hash == pid))
         await session.commit()
         return True
 
@@ -110,7 +119,7 @@ async def reconcile(rpc_url: str) -> int:
             raise rpc.RpcError(f"{payment.asset} did not answer; is this the right network?")
         if int(state, 16):
             status = "settled"
-        elif chain_time > payment.valid_before:
+        elif chain_time > payment.valid_before + LAG_MARGIN:
             status = "failed"
         else:
             continue
@@ -118,6 +127,10 @@ async def reconcile(rpc_url: str) -> int:
             closed += 1
             logger.warning("Payment %s closed from chain state: %s", payment.pid, status)
     return closed
+
+
+def payment_rpc_url(network: str) -> str | None:
+    return os.getenv("PAYMENT_RPC_URL") or PUBLIC_RPC.get(network)
 
 
 async def _loop(rpc_url: str) -> None:
@@ -131,7 +144,7 @@ async def _loop(rpc_url: str) -> None:
 
 @asynccontextmanager
 async def reconciling(network: str):
-    rpc_url = os.getenv("PAYMENT_RPC_URL") or PUBLIC_RPC.get(network)
+    rpc_url = payment_rpc_url(network)
     if not rpc_url:
         logger.warning("Set PAYMENT_RPC_URL to resolve pending payments on %s", network)
         yield

@@ -10,7 +10,7 @@ from enum import Enum
 from sqlalchemy import func, select
 
 from db.database import async_session
-from db.models import COUNTED_STATUSES, AgentProfile, PolicyViolation, Transaction
+from db.models import COUNTED_STATUSES, AgentProfile, PolicyViolation, Setting, Transaction
 
 
 class Decision(str, Enum):
@@ -74,12 +74,24 @@ DEFAULT_POLICIES: list[PolicyRule] = [
 ]
 
 
+async def payments_stopped() -> bool:
+    async with async_session() as session:
+        return await session.get(Setting, "stopped") is not None
+
+
+def violation(rule: str, detail: str) -> dict:
+    """A blocking violation found outside the engine."""
+    return {"rule": rule, "action": Decision.BLOCK.value, "detail": detail}
+
+
 class PolicyEngine:
     def __init__(self, rules: list[PolicyRule] | None = None):
         self.rules = DEFAULT_POLICIES if rules is None else rules
 
-    async def evaluate(self, tx_data: dict) -> PolicyResult:
-        violations = []
+    async def evaluate(self, tx_data: dict, found_before=()) -> PolicyResult:
+        violations = list(found_before)
+        if await payments_stopped():
+            violations.append(violation("emergency_stop", "All payments are stopped"))
         profile = await self._get_profile(tx_data["sender"])
 
         if profile and profile.status != "active":

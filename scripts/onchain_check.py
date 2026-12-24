@@ -84,9 +84,9 @@ async def until(test, seconds=15):
 
 
 class Chain:
-    def __init__(self, url):
+    def __init__(self, url, usdc=USDC):
         self.w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": 60}))
-        self.usdc = self.w3.eth.contract(address=USDC, abi=ABI)
+        self.usdc = self.w3.eth.contract(address=usdc, abi=ABI)
 
     def rpc(self, method, *params):
         reply = self.w3.provider.make_request(method, list(params))
@@ -110,14 +110,14 @@ class Chain:
         return self.usdc.functions.balanceOf(address).call()
 
 
-def facilitator_app(signer, before_settle):
+def facilitator_app(signer, before_settle, network=NETWORK):
     facilitator = x402Facilitator()
-    register_exact_evm_facilitator(facilitator, signer, NETWORK)
+    register_exact_evm_facilitator(facilitator, signer, network)
     app = FastAPI()
 
     @app.get("/supported")
     async def supported():
-        kinds = [{"x402Version": 2, "scheme": "exact", "network": NETWORK}]
+        kinds = [{"x402Version": 2, "scheme": "exact", "network": network}]
         return {"kinds": kinds, "extensions": [], "signers": {}}
 
     # The SDK signer blocks while it waits for the chain, so each call gets a thread

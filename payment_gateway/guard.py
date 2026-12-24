@@ -19,15 +19,17 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from x402 import AbortResult
 
 from agents.orchestrator import PayGuardOrchestrator
 from db.database import async_session
 from db.locks import sender_lock
-from db.models import COUNTED_STATUSES, OpenSettlement, Transaction
+from db.models import AgentProfile, AgentWallet, OpenSettlement, Transaction
+from engine.rules import payments_stopped
+from payment_gateway.decision import decide_and_record, find_counted
 from payment_gateway.monitor import extract_payer_from_payload, normalize_address
-from payment_gateway.reconcile import close_payment
+from payment_gateway.reconcile import close_payment, payment_key
 
 logger = logging.getLogger("payguard.guard")
 
@@ -40,10 +42,8 @@ def payment_id(payment_payload) -> str:
     auth = inner.get("authorization") or {}
     nonce = auth.get("nonce")
     if nonce:
-        payer = extract_payer_from_payload(payment_payload)
-        key = f"{payer}:{nonce}".lower()
-    else:
-        key = json.dumps(inner, sort_keys=True, default=str)
+        return payment_key(extract_payer_from_payload(payment_payload), str(nonce))
+    key = json.dumps(inner, sort_keys=True, default=str)
     return "0x" + hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -122,48 +122,48 @@ class PaymentGuard:
         }
 
         async with sender_lock(payer):
-            async with async_session() as session:
-                seen = await session.execute(
-                    select(Transaction.id)
-                    .where(
-                        Transaction.tx_hash == pid,
-                        Transaction.status.in_(COUNTED_STATUSES),
-                    )
-                    .limit(1)
+            known = await find_counted(pid)
+            if known and known.method == "SIGN":
+                # Signed by one of our managed wallets, so it was already approved and booked
+                return await self._adopt(known.id, tx_data)
+            if known:
+                return "payguard_payment_already_used"
+            details = _open_settlement(pid, payer, payload, context.requirements.asset)
+            denial = await decide_and_record(
+                self.orchestrator, tx_data, pid, rows=[details] if details else []
+            )
+        if denial:
+            logger.info("Blocked payment %s: %s", pid, denial)
+        return "payguard_blocked" if denial else None
+
+    @staticmethod
+    async def _adopt(row_id: int, tx_data: dict) -> str | None:
+        async with async_session() as session:
+            status = await session.scalar(
+                select(AgentProfile.status).where(AgentProfile.address == tx_data["sender"])
+            )
+            if status not in (None, "active") or await payments_stopped():
+                return "payguard_blocked"
+            adopted = await session.execute(
+                update(Transaction)
+                .where(
+                    Transaction.id == row_id,
+                    Transaction.method == "SIGN",
+                    Transaction.status == "pending",
                 )
-                if seen.first():
-                    return "payguard_payment_already_used"
-
-            evaluation = await self.orchestrator.evaluate_transaction(tx_data)
-            blocked = evaluation["final_decision"] == "block"
-            reason = evaluation["policy"]["reason"]
-            if blocked and evaluation["policy"]["decision"] != "block":
-                reason = f"Anomaly detection: {', '.join(evaluation['anomaly']['flags'])}"
-
-            async with async_session() as session:
-                session.add(
-                    Transaction(
-                        **tx_data,
-                        status="blocked" if blocked else "pending",
-                        tx_hash=pid,
-                        policy_decision=(
-                            "block" if blocked else evaluation["policy"]["decision"]
-                        ),
-                        policy_reason=reason,
-                        anomaly_score=evaluation["anomaly"]["score"],
-                        flagged=0 if evaluation["final_decision"] == "allow" else 1,
-                    )
-                )
-                if not blocked:
-                    details = _open_settlement(pid, payer, payload, context.requirements.asset)
-                    if details:
-                        await session.merge(details)
-                await session.commit()
-
-        return "payguard_blocked" if blocked else None
+                .values(method=tx_data["method"], endpoint=tx_data["endpoint"])
+            )
+            await session.commit()
+        return None if adopted.rowcount else "payguard_payment_already_used"
 
     async def _release(self, context) -> None:
+        payer = normalize_address(extract_payer_from_payload(context.payment_payload))
         try:
+            async with async_session() as session:
+                if await session.get(AgentWallet, payer):
+                    # The agent still holds a valid signature and could submit it itself, so
+                    # the budget is only freed once that expires (reconcile.py)
+                    return
             await close_payment(payment_id(context.payment_payload), "failed")
         except Exception:
             logger.exception("Could not release payment; row stays pending")

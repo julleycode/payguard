@@ -83,12 +83,15 @@ class AuditReporter:
             total_row = total.one()
 
             blocked = await session.execute(
-                select(func.count(Transaction.id)).where(
+                select(
+                    func.count(Transaction.id),
+                    func.coalesce(func.sum(Transaction.amount_usd), 0.0),
+                ).where(
                     Transaction.policy_decision == "block",
                     Transaction.timestamp >= today_start,
                 )
             )
-            blocked_count = int(blocked.scalar())
+            blocked_count, blocked_usd = blocked.one()
 
             flagged = await session.execute(
                 select(func.count(Transaction.id)).where(
@@ -124,6 +127,7 @@ class AuditReporter:
             "from": today_start.isoformat(),
             "to": now.isoformat(),
             "total_transactions": int(total_row[0]),
+            "blocked_volume_usd": round(blocked_usd, 4),
             "total_volume_usd": round(float(total_row[1]), 4),
             "blocked_transactions": blocked_count,
             "flagged_transactions": flagged_count,

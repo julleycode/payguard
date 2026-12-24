@@ -1,55 +1,127 @@
 @import "tailwindcss";
 
-:root {
-  --background: #0a0f1a;
-  --foreground: #e2e8f0;
-  --card: #111827;
-  --card-border: #1e293b;
-  --accent-green: #10b981;
-  --accent-red: #ef4444;
-  --accent-yellow: #f59e0b;
-  --accent-blue: #3b82f6;
-}
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+/*
+ * Paper is the green of bank safety paper. Blue ink is money that went through, red is money
+ * that was stopped, and yellow waits for a person. Nothing else uses these three.
+ */
+@theme {
+  --color-*: initial;
+  --color-paper: #d5e2df;
+  --color-sheet: #f7faf9;
+  --color-rule: #bccfcb;
+  --color-ink: #10243a;
+  --color-soft: #465c6e;
+  --color-pass: #2447c6;
+  --color-stop: #c4203b;
+  --color-hold: #f2b632;
+  --font-sans: "Archivo Variable", system-ui, sans-serif;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-mono), monospace;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-size: 15px;
+  line-height: 1.45;
 }
 
-.card {
-  background: var(--card);
-  border: 1px solid var(--card-border);
-  border-radius: 0.5rem;
-  padding: 1.25rem;
+.wide {
+  font-stretch: 118%;
 }
 
-.badge-allow { background: #065f46; color: #6ee7b7; }
-.badge-warn { background: #78350f; color: #fcd34d; }
-.badge-block { background: #7f1d1d; color: #fca5a5; }
-.badge-review { background: #1e3a5f; color: #93c5fd; }
-
-.pulse-green { animation: pulse-g 2s infinite; }
-@keyframes pulse-g {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0.4); }
-  50% { box-shadow: 0 0 0 8px rgba(16,185,129,0); }
+.num {
+  font-variant-numeric: tabular-nums;
 }
 
-.score-bar {
-  height: 6px;
-  border-radius: 3px;
-  background: #1e293b;
-  overflow: hidden;
+:focus-visible {
+  outline: 3px solid var(--color-pass);
+  outline-offset: 2px;
 }
-.score-bar-fill {
-  height: 100%;
-  border-radius: 3px;
-  transition: width 0.5s ease;
+
+dialog::backdrop {
+  background: rgb(16 36 58 / 0.55);
+}
+
+@layer components {
+  .button {
+    @apply cursor-pointer bg-ink px-3.5 py-2 font-semibold text-sheet hover:bg-ink/85 disabled:cursor-default disabled:opacity-50;
+  }
+  .button-plain {
+    @apply cursor-pointer border border-ink/35 px-3.5 py-2 font-semibold hover:border-ink disabled:cursor-default disabled:opacity-50;
+  }
+  .field {
+    @apply w-full border border-ink/35 bg-sheet px-2.5 py-2;
+  }
+}
+
+/* The gate. Rows touch each other, so their posts join into one wall. */
+.gate-row {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) 28px minmax(0, 6fr);
+  min-height: 52px;
+}
+.line {
+  height: 3px;
+  flex: 1 1 14px;
+  min-width: 10px;
+}
+.post {
+  position: relative;
+  margin-block: -0.5px; /* no hairlines where rows meet */
+  background: linear-gradient(var(--color-ink), var(--color-ink)) center / 12px 100% no-repeat;
+}
+.post-open {
+  background:
+    linear-gradient(var(--color-pass), var(--color-pass)) center / 100% 3px no-repeat,
+    linear-gradient(var(--color-ink), var(--color-ink)) center top / 12px calc(50% - 8px) no-repeat,
+    linear-gradient(var(--color-ink), var(--color-ink)) center bottom / 12px calc(50% - 8px) no-repeat;
+}
+.post-stop,
+.post-hold {
+  --mark: var(--color-stop);
+  background:
+    linear-gradient(var(--mark), var(--mark)) 0 center / 8px 3px no-repeat,
+    linear-gradient(var(--mark), var(--mark)) center / 12px 22px no-repeat,
+    linear-gradient(var(--color-ink), var(--color-ink)) center / 12px 100% no-repeat;
+}
+.post-hold {
+  --mark: var(--color-hold);
+}
+
+/* A payment that arrives while you watch runs up to the gate, then through or not. */
+@media (prefers-reduced-motion: no-preference) {
+  .arrive .line {
+    transform-origin: left;
+    animation: run 0.45s cubic-bezier(0.5, 0, 0.8, 0.4) both;
+  }
+  .arrive .after .line {
+    animation-delay: 0.5s;
+    animation-timing-function: cubic-bezier(0.1, 0.6, 0.4, 1);
+  }
+  .arrive .after > :not(.line) {
+    animation: show 0.2s 0.6s both;
+  }
+  .arrive .post-stop {
+    animation: hit 0.35s 0.42s both;
+  }
+}
+@keyframes run {
+  from {
+    transform: scaleX(0);
+  }
+}
+@keyframes show {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes hit {
+  0% {
+    --mark: var(--color-ink);
+  }
+  30% {
+    transform: translateX(5px);
+  }
+  60% {
+    transform: translateX(-2px);
+  }
 }

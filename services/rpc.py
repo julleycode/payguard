@@ -16,6 +16,14 @@ class RateLimited(RpcError):
     pass
 
 
+class Rejected(RpcError):
+    """The node understood the call and refused it."""
+
+    def __init__(self, error: dict):
+        super().__init__(str(error.get("message"))[:300])
+        self.code = error.get("code")
+
+
 async def batch(url: str, calls: list[tuple[str, list]]) -> list:
     """Results in the order of the calls. Raises RpcError unless every call succeeds."""
     body = [
@@ -36,10 +44,16 @@ async def _send(url: str, body: list[dict]) -> list:
             response = await client.post(url, json=body)
         if response.status_code == 429 or "limit reached" in response.text:
             raise RateLimited("node is rate limiting")
-        results = {item["id"]: item["result"] for item in response.raise_for_status().json()}
+        items = response.raise_for_status().json()
+        for item in items:
+            if isinstance(item.get("error"), dict):
+                raise Rejected(item["error"])
+        results = {item["id"]: item["result"] for item in items}
         return [results[i] for i in range(len(body))]
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
-        raise RpcError(f"RPC call failed: {e!r}") from e
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
+        # Never the full error: it contains the URL, and with it the provider's API key
+        status = getattr(getattr(e, "response", None), "status_code", "")
+        raise RpcError(f"RPC call failed: {type(e).__name__} {status}".rstrip()) from None
 
 
 def eth_call(to: str, data: str, block: int | str = "latest") -> tuple[str, list]:

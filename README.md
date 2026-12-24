@@ -1,85 +1,87 @@
 # PayGuard
 
-**AI-Powered Compliance Layer for Autonomous Agent Payments**
+**A wallet for AI agents that cannot be talked into emptying itself.**
 
-PayGuard monitors, analyzes, and secures AI agent financial transactions in real-time using a three-layer anomaly detection pipeline powered by AMD MI300X GPUs.
+An agent that can pay can be tricked into paying: by an API that names any price, by text hidden
+in a web page, by a swap that sends the money elsewhere. PayGuard keeps the private key and gives
+the agent a token. Every payment is simulated and checked against the owner's rules **before**
+anything is signed.
 
-Built for the [AMD Developer Hackathon: Act II](https://lablab.ai) — combining **Track 1** (AI Agents & Agentic Workflows) with **Track 2** (X402 Payments / Financial Operations).
+![Payments run up to the gate. Approved ones pass through, refused ones stop there with the reason.](docs/gate.png)
 
----
+## See it in one command
 
-## What It Does
-
-AI agents increasingly make autonomous payments — calling APIs, purchasing data feeds, settling micropayments. **PayGuard** ensures these transactions are safe, compliant, and auditable.
-
-**The Problem:** Autonomous agents can be exploited — prompt injection attacks, compromised wallets, infinite loops, and price manipulation can drain funds without human oversight.
-
-**The Solution:** A three-layer AI security pipeline that evaluates every transaction in real-time:
-
-1. **Statistical Baseline** — Velocity tracking, amount analysis, endpoint novelty detection, off-hours flagging
-2. **ML Anomaly Detection** — Isolation Forest model (200 trees, 6 features) trained on normal transaction patterns
-3. **LLM Deep Analysis** — Llama 3.1 on AMD MI300X provides explainable risk assessment for flagged transactions
-
-## Architecture
-
-```
-Agent Wallet ──► X402 Payment ──► PayGuard Pipeline ──► Allow/Block/Review
-     │               │                   │
-     │          HTTP 402 +          ┌─────┴─────┐
-     │          USDC on Base        │           │
-     │                         Statistical   ML Model
-     │                         Baseline    (IsolationForest)
-     │                              │           │
-     │                              └─────┬─────┘
-     │                                    │
-     │                              LLM Analysis
-     │                           (Llama 3.1 on MI300X)
-     │                                    │
-     │                              ┌─────┴─────┐
-     │                              │           │
-     │                          Orchestrator  Auditor
-     │                              │         Agent
-     │                              │           │
-     └──────────────────────────────┴───── Dashboard
-                                     (Next.js Real-time)
+```bash
+git clone https://github.com/julleycode/payguard.git && cd payguard
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+python scripts/demo.py          # then open http://localhost:3001
 ```
 
-## Key Features
+This needs [Foundry's anvil](https://getfoundry.sh) and Node.js 20.9+, but no AI key and no money. It copies
+Base mainnet to your machine, starts three agents, and lets you attack them from the dashboard:
 
-- **X402 Payment Gateway** — HTTP 402 protocol for stablecoin micropayments (USDC on Base Sepolia)
-- **Policy Engine** — Configurable rules: daily caps, per-tx limits, velocity limits, endpoint allowlists
-- **ML Anomaly Scorer** — Isolation Forest plus deviation from normal, see [ML Model Details](#ml-model-details)
-- **LLM Risk Analyzer** — Natural language explanations for every flagged transaction
-- **Autonomous Auditor** — Generates compliance reports with risk scoring and recommendations
-- **Real-time Dashboard** — Live transaction feed via SSE, anomaly charts, agent monitoring, audit reports
-- **5 Attack Types Detected** — Unknown endpoints, amount manipulation, velocity spikes, excessive spend, off-hours activity
+| Attack | What happens |
+|---|---|
+| An API asks for the whole wallet, [the x402 SDK flaw published in October 2026](https://thehackernews.com/2026/10/critical-x402-sdk-flaw-could-let.html) | Not signed |
+| A web page tells the agent to pay a stranger | Not signed |
+| A Uniswap trade that pays out to the attacker | Simulated, seen, not signed |
+| A contract asks for unlimited access | Not signed |
+| Twelve payments at once to slip past the daily limit | Only what fits is paid |
+| An unusually large invoice | Waits until you approve it |
+| Someone copied a private key | Cannot be prevented: the wallet is frozen and the loss is booked |
 
-## Tech Stack
+The contracts (USDC, WETH, Uniswap) are the real ones. The agents follow a script, and the older
+payments in the chart are sample data, marked as such.
 
-| Component | Technology |
-|-----------|-----------|
-| GPU | AMD MI300X (ROCm) on AMD AI Developer Cloud |
-| LLM | Llama 3.1 8B Instruct (open-source, MIT-compatible) |
-| ML | scikit-learn Isolation Forest + StandardScaler |
-| Payments | X402 by Coinbase (HTTP 402 + EIP-3009 USDC) |
-| Backend | FastAPI + SQLAlchemy async, SQLite or PostgreSQL |
-| Frontend | Next.js 16 + Tailwind CSS + Recharts |
-| Real-time | Server-Sent Events (SSE) |
-| Network | Base Sepolia (eip155:84532) |
+## What makes it different
 
-## Quick Start
+- **It judges effects, not claims.** A transaction is run against the current chain first. What
+  leaves the wallet counts, including what a contract *could* still take, because a hostile one
+  can behave differently when it is simulated.
+- **Refused is the default.** Unknown recipients, contracts, tokens and message types are not
+  signed. If the chain, the price source or PayGuard itself fails, nothing is signed.
+- **A person decides the large ones.** Above a limit you choose, the payment waits. The approval
+  is for that exact payment, once, for an hour.
+- **It proves what it did.** Each decision gets a signed receipt that names the exact rules in
+  force and is linked to the one before. Anyone can check them without access to PayGuard.
+- **It looks for its own blind spots.** The chain is watched for payments that went around it.
+- **One button stops everything.**
 
-### Prerequisites
+## Connect an agent
 
-- Python 3.12+
-- Node.js 18+
-- [uv](https://docs.astral.sh/uv/) (recommended) or pip
+Create an agent on the dashboard's Agents page. It gives you this, with the token filled in, for
+Claude, Cursor or any other MCP client (`pip install -e ".[mcp]"`):
 
-### Setup
+```json
+{"mcpServers": {"payguard": {
+  "command": "python", "args": ["/path/to/payguard/payguard_mcp.py"],
+  "env": {"PAYGUARD_URL": "https://payguard.example", "PAYGUARD_WALLET_TOKEN": "pgw_..."}}}}
+```
+
+The model gets four tools: `wallet_info`, `call_paid_api`, `send_usdc` and `send_transaction`.
+In Python, use [`ManagedWallet`](#managed-wallets).
+
+## How it decides
+
+```
+agent ── token ──► PayGuard ── 1 simulate on the chain ── 2 rules ── 3 anomaly score ──┐
+                                                                                       │
+      refused, with the reason ◄── block ──┬── hold ──► a person decides               │
+                                           └── allow ─► book ► receipt ► sign ► send ◄─┘
+```
+
+The rules always have the last word. Behind them, a statistical baseline and an Isolation Forest
+score how unusual a payment is; an optional LLM explains it and can only ever make the result
+stricter.
+
+Built with FastAPI, SQLAlchemy (SQLite or PostgreSQL), the x402 SDK, scikit-learn and Next.js.
+
+## Setup
 
 ```bash
 # Clone and enter project
-git clone https://github.com/YOUR_USERNAME/payguard.git
+git clone https://github.com/julleycode/payguard.git
 cd payguard
 
 # Create Python environment
@@ -121,16 +123,6 @@ python -m uvicorn main:app --port 8000  # API server
 cd dashboard && npm run dev -- -p 3001  # Dashboard
 ```
 
-### Demo
-
-```bash
-# Full demo (starts server, seeds data, runs attacks)
-python demo_live.py
-
-# Quick demo against running server
-python demo_live.py --quick
-```
-
 ## Tests
 
 ```bash
@@ -145,7 +137,7 @@ Set `TEST_DATABASE_URL` to also run it on PostgreSQL; the tables in that databas
 
 PayGuard decides **before** settlement: a blocked payment gets HTTP 402, no data is returned
 and no money moves. If the evaluation itself fails, the payment is denied. `review` payments
-go through and are flagged.
+go through and are flagged; to have a person decide, set `approve_above` on a managed wallet.
 
 1. In `.env` set `TESTNET_MODE=false`, `NETWORK`, a `FACILITATOR_URL` that supports that
    network, `SERVER_EVM_ADDRESS`, `PAYGUARD_API_KEY` and `DASHBOARD_PASSWORD`. The server
@@ -182,20 +174,121 @@ The paid endpoints only use sources that may be used in a paid service:
 Per-agent limits live in `agent_profiles` (`daily_cap`, `max_per_tx`, `status`). Any status other
 than `active` blocks the agent. Agents without a profile get the defaults in `engine/rules.py`.
 
+## Controlling Everything an Agent Spends
+
+The payment gateway above guards money coming **into** your API. To control what agents pay
+**out**, there are three levels:
+
+| Setup | What PayGuard does |
+|---|---|
+| **Managed wallet**: PayGuard holds the key, the agent holds a token | Nothing is signed without approval, so a blocked payment cannot happen |
+| **Ask first**: your system keeps its own key and calls `authorized()` | Approves and reserves the amount. Your code has to ask |
+| **Watch**: the wallet is in `agent_profiles` | Finds unapproved USDC payments on chain a minute later and counts them towards the cap |
+
+### Managed wallets
+
+Set `WALLET_MASTER_KEY` and `PAYGUARD_API_KEY`, then create a wallet for an agent:
+
+```bash
+curl -X POST localhost:8000/dashboard/wallets -H "X-API-Key: $PAYGUARD_API_KEY" \
+  -H "Content-Type: application/json" -d '{
+    "name": "research-bot", "daily_cap": 20, "max_per_tx": 2, "approve_above": 1,
+    "recipients": ["0x..."],
+    "contracts": {"0x2626664c2603336E57B271c5C0b26F421741e481": "swap"}}'
+```
+
+The reply contains the address to fund (USDC, and a little ETH for transfers and swaps) and the
+agent's token. The agent uses it like this:
+
+```python
+wallet = ManagedWallet("https://payguard.example", token)
+await wallet.call_api("https://some-api.example/data")      # any x402 API
+await wallet.transfer("0x...", "1.50", request_id="inv-7")  # USDC
+await wallet.transaction(router, data=calldata)             # swap or contract call
+```
+
+Rules, on top of the same caps and anomaly detection as incoming payments:
+
+- **Recipients** must be on the wallet's list. `"*"` allows anyone, for agents that pay many
+  different APIs; then only the caps limit a hijacked agent.
+- **Contracts** must be on the list, as `"swap"` (must return at least 95% of the value) or
+  `"pay"` (may spend up to the caps). List only contracts you trust.
+- Every transaction is **simulated** first and judged by what it does, not by what it claims.
+  Refused: approvals above `max_per_tx` or for unlisted contracts, and tokens without a known
+  price (known are USDC, ETH, WETH, and cbBTC on mainnet).
+- Permits and other signed messages are never signed; they can empty a wallet without a
+  transaction. The only exception is an x402 payment in USDC, valid for an hour at most.
+- Payments above `approve_above` answer 403 `approval_required` and wait on the dashboard. Once
+  approved, the agent sends the same request again (`ManagedWallet` raises `ApprovalRequired`).
+  The rules still apply; an unusual pattern alone does not block a payment a person decides on.
+  A refusal holds for an hour, so the agent cannot keep asking.
+- A swap is booked with the most the contract could take: its whole allowance. Approve only what
+  the next swap needs. Permit2 cannot be listed, because it can hand tokens to anyone.
+- One transaction at a time per wallet. With the same `request_id`, a payment is never made twice.
+- If the chain or the price source is unreachable, nothing is signed.
+
+If a wallet's key is ever used outside PayGuard, the agent is frozen. Freeze one yourself on the
+dashboard's Agents tab. To get funds out or retire a wallet, use
+`python scripts/export_wallet_key.py 0x...`.
+
+### Receipts
+
+```bash
+curl -H "X-API-Key: $PAYGUARD_API_KEY" localhost:8000/dashboard/receipts/0x... > receipts.json
+python scripts/verify_receipts.py receipts.json <public key>
+```
+
+The public key is `receipt_key` in `GET /dashboard/status`. It is derived from
+`WALLET_MASTER_KEY` (or the API key), so whoever runs the server could sign a new history.
+Keep the key and the latest hash outside the server if you need proof against its operator.
+
+### Systems with their own keys
+
+```python
+async with authorized(url, api_key, sender, receiver, 1.50, "invoice 7") as approval:
+    approval.tx_hash = await pay(...)   # runs only if approved; released if it raises
+```
+
+### Limits you should know
+
+- The server holds the keys. Whoever has both the database and `WALLET_MASTER_KEY` has the
+  money, so keep only working balances in these wallets.
+- An agent can pick a bad minimum output for a swap and lose up to `max_per_tx` to price
+  manipulation between simulation and execution.
+- Watching needs a node that allows `eth_getLogs`. Base's public mainnet node does not, so set
+  `PAYMENT_RPC_URL` there; the dashboard shows a warning while watching fails. Wallets whose key
+  PayGuard does not hold are only watched for USDC, not for ETH or other tokens.
+- "Stop all payments" refuses new ones. Transactions already signed can still arrive.
+- Smart-contract accounts, other chains than Base, and x402 payments through Permit2 are not
+  supported.
+
+`python scripts/onchain_wallet_check.py` runs all of this against the real USDC and Uniswap
+contracts on a local copy of Base mainnet.
+
 ## Project Structure
 
 ```
 payguard/
 ├── main.py                    # Unified server: X402 + PayGuard + dashboard API
-├── demo_live.py               # Live demo script (5 phases)
+├── payguard_mcp.py            # MCP server: the wallet as tools for Claude, Cursor, ...
+├── demo_live.py               # Older terminal demo
 ├── start.sh                   # Launch both servers
 │
 ├── payment_gateway/
 │   ├── client.py              # AgentWallet (x402 client)
 │   ├── server.py              # Standalone X402 server
 │   ├── guard.py               # Approves or denies each payment before settlement
+│   ├── decision.py            # Decides on a payment and books it
+│   ├── receipts.py            # Signed, linked receipts of every decision
+│   ├── managed.py             # Client for managed wallets and authorized()
 │   ├── reconcile.py           # Looks up unclear payments on chain
 │   └── monitor.py             # Payload helpers
+│
+├── wallet/
+│   ├── service.py             # Signs for agents after approval
+│   ├── chain.py               # Simulates transactions, tracks their outcome
+│   ├── keys.py                # Encrypted keys and agent tokens
+│   └── watch.py               # Finds spending outside PayGuard
 │
 ├── engine/
 │   ├── rules.py               # Policy engine (caps, velocity, allowlists)
@@ -220,6 +313,7 @@ payguard/
 │   ├── paid.py                # X402-gated endpoints
 │   ├── events.py              # Live events, across processes on PostgreSQL
 │   ├── rate_limit.py          # Per-client request limit
+│   ├── wallets.py             # Managed wallets and authorize API
 │   └── routes.py              # Dashboard REST API + SSE stream + audit endpoints
 │
 ├── services/
@@ -227,7 +321,11 @@ payguard/
 │   └── rpc.py                 # Blockchain node calls
 │
 ├── scripts/
+│   ├── demo.py                # Everything on your machine, with attacks to try
+│   ├── verify_receipts.py     # Check exported receipts without PayGuard
 │   ├── onchain_check.py       # Real USDC transfers on a local copy of Base Sepolia
+│   ├── onchain_wallet_check.py # Managed wallets on a local copy of Base mainnet
+│   ├── export_wallet_key.py   # Recover a managed wallet
 │   └── train_model.py         # ML model training pipeline
 │
 ├── simulator/
@@ -235,7 +333,7 @@ payguard/
 │
 ├── dashboard/                 # Next.js 16 frontend
 │   └── src/
-│       ├── components/        # StatsCards, TransactionTable, LiveFeed, etc.
+│       ├── components/        # Gate, Agents, Proof, ...
 │       └── lib/               # API client, types
 │
 └── models/                    # Trained ML model artifacts (.joblib)
@@ -286,8 +384,29 @@ Send `X-API-Key` when `PAYGUARD_API_KEY` is set.
 | `GET /dashboard/timeline` | Time-series chart data |
 | `GET /dashboard/stream` | SSE real-time events |
 | `POST /dashboard/evaluate` | Dry-run evaluation (nothing is paid or stored as history) |
+| `POST /dashboard/authorize` | Ask before paying; an approval reserves the amount |
+| `POST /dashboard/authorize/{id}/complete` | Report the outcome, which confirms or releases it |
+| `POST /dashboard/wallets` | Create a managed wallet |
+| `POST /dashboard/wallets/{address}/token` | Replace an agent's token |
+| `PATCH /dashboard/agents/{address}` | Change status, caps, recipients or contracts |
+| `GET /dashboard/status` | Network, emergency stop, whether spending outside PayGuard is detected |
+| `POST /dashboard/stop` | Stop all payments, or allow them again |
+| `GET /dashboard/approvals` | Payments that wait for a person |
+| `POST /dashboard/approvals/{id}` | Approve or refuse one |
+| `GET /dashboard/receipts/{address}` | Signed receipts of an agent |
+| `GET /dashboard/receipts/{address}/check` | Verify them |
 | `POST /dashboard/audit/run` | Trigger compliance audit |
 | `GET /dashboard/audit/reports` | Audit report history |
+
+### Agent wallet
+Send `Authorization: Bearer <wallet token>`.
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /wallet` | Address, limits, what is left today and who may be paid |
+| `POST /wallet/sign` | Sign an x402 payment |
+| `POST /wallet/transfer` | Send USDC |
+| `POST /wallet/transaction` | Send ETH or call a contract |
 
 ## How X402 Works
 
@@ -295,7 +414,7 @@ Send `X-API-Key` when `PAYGUARD_API_KEY` is set.
 2. Server responds with **HTTP 402** + payment requirements (price, wallet, network)
 3. Agent signs a USDC transfer via **EIP-3009** (TransferWithAuthorization)
 4. **PayGuard evaluates the payment** through all 3 detection layers and blocks it if needed
-5. The payment settles on Base Sepolia (skipped when `TESTNET_MODE=true`)
+5. The payment settles on chain (skipped when `TESTNET_MODE=true`)
 6. Server delivers the API response
 
 ## License

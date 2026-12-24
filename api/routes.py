@@ -16,7 +16,14 @@ from agents.orchestrator import PayGuardOrchestrator
 from api import events
 from api.auth import require_api_key
 from db.database import async_session
-from db.models import COUNTED_STATUSES, AgentProfile, AuditReport, PolicyViolation, Transaction
+from db.models import (
+    COUNTED_STATUSES,
+    AgentProfile,
+    AgentWallet,
+    AuditReport,
+    PolicyViolation,
+    Transaction,
+)
 from engine.reporter import AuditReporter
 from payment_gateway.monitor import normalize_address
 
@@ -106,6 +113,7 @@ async def list_agents():
             .group_by(func.lower(Transaction.sender))
         )
         spent_today = dict(spend.all())
+        wallets = {w.address: w for w in await session.scalars(select(AgentWallet))}
 
     return [
         {
@@ -117,6 +125,10 @@ async def list_agents():
             "spent_today": round(spent_today.get(a.address.lower(), 0.0), 6),
             "total_spent": a.total_spent,
             "total_transactions": a.total_transactions,
+            "managed": a.address in wallets,
+            "recipients": wallets[a.address].recipients if a.address in wallets else None,
+            "contracts": wallets[a.address].contracts if a.address in wallets else None,
+            "approve_above": wallets[a.address].approve_above if a.address in wallets else None,
         }
         for a in agents
     ]
@@ -183,11 +195,12 @@ async def transaction_timeline(hours: int = Query(24, ge=1, le=168)):
         bucket_ts = datetime.fromtimestamp(epoch - epoch % (bucket_minutes * 60), timezone.utc)
         key = bucket_ts.isoformat()
         if key not in buckets:
-            buckets[key] = {"timestamp": key, "total": 0, "flagged": 0, "blocked": 0, "volume": 0.0, "avg_score": 0.0, "_scores": []}
+            buckets[key] = {"timestamp": key, "total": 0, "flagged": 0, "blocked": 0, "passed": 0, "volume": 0.0, "avg_score": 0.0, "_scores": []}
         b = buckets[key]
         b["total"] += 1
         if tx.status in COUNTED_STATUSES:
             b["volume"] += tx.amount_usd
+            b["passed"] += 1
         if tx.flagged:
             b["flagged"] += 1
         if tx.policy_decision == "block":
@@ -261,12 +274,16 @@ class EvaluateRequest(BaseModel):
     method: str = Field("GET", max_length=10, pattern=PRINTABLE)
     timestamp: datetime | None = None
 
+    def to_transaction(self) -> dict:
+        ts = self.timestamp or datetime.now(timezone.utc)
+        return {
+            **self.model_dump(),
+            "sender": normalize_address(self.sender),
+            "timestamp": ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc),
+        }
+
 
 @router.post("/evaluate")
 async def evaluate_transaction(request: EvaluateRequest):
     """Dry run: scores a hypothetical payment. Nothing is paid or added to history."""
-    tx_data = request.model_dump()
-    tx_data["sender"] = normalize_address(request.sender)
-    ts = request.timestamp or datetime.now(timezone.utc)
-    tx_data["timestamp"] = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-    return await orchestrator.evaluate_transaction(tx_data)
+    return await orchestrator.evaluate_transaction(request.to_transaction())

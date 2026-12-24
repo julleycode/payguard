@@ -34,12 +34,19 @@ from api.paid import router as paid_router
 from api.rate_limit import RateLimitMiddleware
 from api.routes import orchestrator
 from api.routes import router as dashboard_router
+from api.wallets import add_error_handlers
+from api.wallets import admin as wallet_admin_router
+from api.wallets import agent as wallet_router
 from db.database import async_session, init_db
 from db.locks import single_server
 from payment_gateway.guard import PaymentGuard, payment_id
-from payment_gateway.reconcile import reconciling
+from payment_gateway.reconcile import payment_rpc_url, reconciling
 from payment_gateway.testnet import TestnetFacilitatorClient
 from services.market import market
+from wallet.chain import USDC
+from wallet.keys import master_key
+from wallet.service import WalletService
+from wallet.watch import watching
 
 load_dotenv()
 
@@ -81,6 +88,15 @@ def check_config() -> None:
         )
     if not TESTNET_MODE and not os.getenv("PAYGUARD_API_KEY"):
         problems.append("PAYGUARD_API_KEY is required when TESTNET_MODE=false")
+    try:
+        wallets_on = master_key() is not None
+    except ValueError:
+        wallets_on = False
+        problems.append("WALLET_MASTER_KEY is invalid; see .env.example for how to create one")
+    if wallets_on and not os.getenv("PAYGUARD_API_KEY"):
+        problems.append("PAYGUARD_API_KEY is required when WALLET_MASTER_KEY is set")
+    if wallets_on and NETWORK not in USDC:
+        problems.append(f"Managed wallets work on {', '.join(USDC)}, not on {NETWORK}")
     if problems:
         raise RuntimeError("Invalid configuration: " + "; ".join(problems))
     if not os.getenv("PAYGUARD_API_KEY"):
@@ -92,7 +108,8 @@ async def lifespan(_app: FastAPI):
     check_config()
     async with single_server(), listening():
         await init_db()
-        async with reconciling(NETWORK):
+        rpc_url = payment_rpc_url(NETWORK)
+        async with reconciling(NETWORK), watching(NETWORK, rpc_url):
             mode = "testnet" if TESTNET_MODE else "live"
             print(f"PayGuard started. X402={mode} | Network={NETWORK}")
             print(f"Server wallet: {SERVER_ADDRESS}")
@@ -139,6 +156,11 @@ def create_app() -> FastAPI:
     # --- Dashboard + health ---
     app.include_router(paid_router)
     app.include_router(dashboard_router)
+    app.include_router(wallet_admin_router)
+    app.include_router(wallet_router)
+    add_error_handlers(app)
+    if os.getenv("WALLET_MASTER_KEY") and NETWORK in USDC:
+        app.state.wallets = WalletService(orchestrator, NETWORK, payment_rpc_url(NETWORK))
 
     @app.get("/")
     async def root():

@@ -7,6 +7,10 @@ const digest = (value: string) => createHash("sha256").update(value).digest();
 // API key, so once a key is configured a password is mandatory.
 export function proxy(request: NextRequest) {
   const password = process.env.DASHBOARD_PASSWORD;
+  // scripts/demo.py listens on this machine only and uses this well-known key
+  if (process.env.PAYGUARD_DEMO === "true" && process.env.PAYGUARD_API_KEY === "demo") {
+    return NextResponse.next();
+  }
   if (!password) {
     return process.env.PAYGUARD_API_KEY
       ? new NextResponse("DASHBOARD_PASSWORD is not set", { status: 503 })

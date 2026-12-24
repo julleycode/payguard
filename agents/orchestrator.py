@@ -23,14 +23,16 @@ class PayGuardOrchestrator:
     def on_event(self, handler):
         self._event_handlers.append(handler)
 
-    async def evaluate_transaction(self, tx_data: dict) -> dict:
+    async def evaluate_transaction(
+        self, tx_data: dict, policy: PolicyEngine | None = None, violations=()
+    ) -> dict:
         amount = tx_data["amount_usd"]
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             raise ValueError("amount_usd must be a number")
         if not math.isfinite(amount) or amount < 0:
             raise ValueError("amount_usd must be finite and not negative")
 
-        policy_result = await self.policy_engine.evaluate(tx_data)
+        policy_result = await (policy or self.policy_engine).evaluate(tx_data, violations)
         anomaly_result = await self.anomaly_detector.score(tx_data)
         final_decision = self._resolve(policy_result, anomaly_result)
 

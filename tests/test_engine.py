@@ -279,7 +279,7 @@ def test_startup_config(monkeypatch, address, testnet, network, key, problem):
 
 def test_dotenv_file_is_used(tmp_path):
     """Settings are read at import, so .env has to be loaded before that."""
-    for name in ("main.py", "agents", "api", "db", "engine", "payment_gateway", "services"):
+    for name in ("main.py", "agents", "api", "db", "engine", "payment_gateway", "services", "wallet"):
         (tmp_path / name).symlink_to(ROOT / name)
     # python-dotenv searches upwards from the calling file, which symlinks keep in tmp_path
     (tmp_path / ".env").write_text(
