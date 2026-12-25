@@ -6,13 +6,15 @@ import httpx
 
 TIMEOUT = 10
 RETRY_WAITS = (1, 2, 4)  # public nodes limit calls per second
+# One address can stand for many nodes, and the one that answers may lag a block behind
+BEHIND = ("block not found", "header not found")
 
 
 class RpcError(Exception):
     pass
 
 
-class RateLimited(RpcError):
+class TryAgain(RpcError):
     pass
 
 
@@ -33,7 +35,7 @@ async def batch(url: str, calls: list[tuple[str, list]]) -> list:
     for wait in RETRY_WAITS:
         try:
             return await _send(url, body)
-        except RateLimited:
+        except TryAgain:
             await asyncio.sleep(wait)
     return await _send(url, body)
 
@@ -43,10 +45,12 @@ async def _send(url: str, body: list[dict]) -> list:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.post(url, json=body)
         if response.status_code == 429 or "limit reached" in response.text:
-            raise RateLimited("node is rate limiting")
+            raise TryAgain("node is rate limiting")
         items = response.raise_for_status().json()
         for item in items:
             if isinstance(item.get("error"), dict):
+                if str(item["error"].get("message")).lower().startswith(BEHIND):
+                    raise TryAgain("node has not seen this block yet")
                 raise Rejected(item["error"])
         results = {item["id"]: item["result"] for item in items}
         return [results[i] for i in range(len(body))]

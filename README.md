@@ -174,7 +174,8 @@ database the API refuses to start, because spending limits would be forgotten.
 
 Servers there sleep between requests, so `vercel.json` calls `/cron` every minute for the
 background checks (needs the Pro plan). The dashboard refreshes every few seconds instead of
-streaming. If the schedule stops, the dashboard says so.
+streaming. If the schedule stops, the dashboard says so. The anomaly model is trained during
+each build, which takes about a minute.
 
 ### Data licences
 
