@@ -55,6 +55,11 @@ async def test_busy_node_is_asked_again(market_replies):
     assert (await market.prices())["btc_usd"] > 0
 
 
+async def test_node_a_block_behind_is_asked_again(market_replies):
+    market_replies["behind"] = 2
+    assert (await market.prices())["btc_usd"] > 0
+
+
 async def test_report_does_not_fetch_old_blocks_twice(market_replies):
     await market.report()
     market._cache.clear()

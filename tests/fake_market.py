@@ -33,6 +33,10 @@ def handler(request: httpx.Request, replies: dict) -> httpx.Response:
     if replies.get("limited", 0) > 0:
         replies["limited"] -= 1
         return httpx.Response(429)
+    if replies.get("behind", 0) > 0 and b"eth_call" in request.content:
+        replies["behind"] -= 1
+        error = {"code": -32000, "message": "block not found: 0x4773c5e"}
+        return httpx.Response(200, json=[{"jsonrpc": "2.0", "id": 0, "error": error}])
     if "rpc" in replies:
         status, body = replies["rpc"]
         return httpx.Response(status, text=body if isinstance(body, str) else json.dumps(body))
