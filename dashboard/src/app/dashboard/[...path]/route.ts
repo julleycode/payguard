@@ -33,4 +33,4 @@ async function forward(request: Request) {
   }
 }
 
-export { forward as GET, forward as POST };
+export { forward as GET, forward as PATCH, forward as POST };

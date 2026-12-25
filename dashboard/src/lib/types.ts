@@ -20,48 +20,79 @@ export interface Agent {
   status: string;
   daily_cap: number;
   max_per_tx: number;
+  approve_above: number | null;
   spent_today: number;
   total_spent: number;
   total_transactions: number;
+  managed: boolean;
+  recipients: string[] | null;
+  contracts: Record<string, string> | null;
 }
 
-export interface Violation {
-  id: number;
-  timestamp: string;
-  rule_name: string;
-  severity: string;
-  description: string;
-  agent_address: string;
+export interface Status {
+  stopped: boolean;
+  network: string;
+  testnet_mode: boolean;
+  wallets_enabled: boolean;
+  receipt_key: string;
+  watcher: { running: boolean; last_success: string | null; error: string | null };
+}
+
+export interface Waiting {
+  id: string;
+  created_at: string;
+  address: string;
+  action: string;
+  receiver: string;
+  amount_usd: number;
 }
 
 export interface Stats {
   total_transactions: number;
   total_volume_usd: number;
   blocked_transactions: number;
-  flagged_transactions: number;
-  total_violations: number;
-  agents: { address: string; transactions: number; spend_usd: number }[];
+  blocked_volume_usd: number;
 }
 
 export interface TimelineBucket {
   timestamp: string;
   total: number;
-  flagged: number;
+  passed: number;
   blocked: number;
-  volume: number;
-  avg_score: number;
 }
 
 export interface AuditReport {
   id: number;
   timestamp: string;
-  report_type: string;
-  agent_address: string | null;
   risk_level: string;
   total_transactions: number;
   flagged_count: number;
   blocked_count: number;
   summary: string;
   recommendations: string[];
-  llm_analysis: Record<string, unknown>;
+}
+
+export interface ReceiptExport {
+  agent: string;
+  receipts: {
+    transaction_id: number;
+    body: string;
+    hash: string;
+    signature: string;
+    public_key: string;
+  }[];
+  policies: Record<string, string>;
+}
+
+export interface ReceiptCheck {
+  valid: boolean;
+  receipts: number;
+  at?: number;
+  problem?: string;
+}
+
+export interface Demo {
+  names: Record<string, string>;
+  thief_balance: number;
+  attacks: { id: string; title: string; detail: string }[];
 }

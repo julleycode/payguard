@@ -21,21 +21,24 @@ load_dotenv()
 class AgentWallet:
     """An AI agent's wallet that makes X402 payments on Base Sepolia."""
 
-    def __init__(self, private_key: str | None = None, name: str = "agent"):
-        self.private_key = private_key or os.getenv("AGENT_EVM_PRIVATE_KEY")
+    def __init__(self, private_key: str | None = None, name: str = "agent", signer=None):
+        """Without a `signer`, pays with the private key given or in AGENT_EVM_PRIVATE_KEY."""
         self.name = name
+        if signer is None:
+            key = private_key or os.getenv("AGENT_EVM_PRIVATE_KEY")
+            signer = EthAccountSigner(Account.from_key(key))
 
         self._client = x402Client()
-        self._account = Account.from_key(self.private_key)
-        register_exact_evm_client(self._client, EthAccountSigner(self._account))
+        register_exact_evm_client(self._client, signer)
 
         self._http_helper = x402HTTPClient(self._client)
-        self.address = self._account.address
+        self.address = signer.address
         self.tx_log: list[dict] = []
 
     async def call_api(self, url: str, method: str = "GET", **kwargs) -> dict:
         """Make a paid API call. X402 SDK handles 402 -> payment -> retry."""
-        async with x402HttpxClient(self._client) as http:
+        # Settling takes a few seconds; giving up earlier means paying for no answer
+        async with x402HttpxClient(self._client, timeout=60) as http:
             if method.upper() == "GET":
                 response = await http.get(url, **kwargs)
             elif method.upper() == "POST":

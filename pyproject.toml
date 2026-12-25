@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
-    "x402[evm,fastapi,httpx]>=2.0.0",
+    "x402[evm,fastapi,httpx]>=2.20.0",
     "eth-account>=0.13.0",
     "python-dotenv>=1.0.0",
     "sqlalchemy[asyncio]>=2.0.0",
@@ -18,6 +18,7 @@ dependencies = [
     "scikit-learn>=1.5.0",
     "numpy>=1.26.0",
     "joblib>=1.4.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]
@@ -25,18 +26,20 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.6.0",
+    "mcp>=2.4,<3",
 ]
 # Kept so existing `.[ml]` installs still work; these are core dependencies now.
 ml = []
 postgres = ["asyncpg>=0.29.0"]
+mcp = ["mcp>=2.4,<3"]
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["agents", "api", "db", "engine", "payment_gateway", "scripts", "services", "simulator"]
-py-modules = ["main"]
+packages = ["agents", "api", "db", "engine", "payment_gateway", "scripts", "services", "simulator", "wallet"]
+py-modules = ["main", "payguard_mcp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -46,3 +49,6 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_wallet_attacks.py" = ["F811"]  # fixtures imported from test_wallet

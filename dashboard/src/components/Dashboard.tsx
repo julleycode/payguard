@@ -1,212 +1,229 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import type {
-  Agent,
-  AuditReport,
-  Stats,
-  TimelineBucket,
-  Transaction,
-  Violation,
-} from "@/lib/types";
-import AgentCards from "./AgentCards";
-import AuditPanel from "./AuditPanel";
-import LiveFeed from "./LiveFeed";
-import ScoreDistribution from "./ScoreDistribution";
-import StatsCards from "./StatsCards";
-import TimelineChart from "./TimelineChart";
-import TransactionTable from "./TransactionTable";
-import ViolationLog from "./ViolationLog";
+import { money, networkName, short } from "@/lib/text";
+import type { Agent, Demo, Stats, Status, TimelineBucket, Transaction, Waiting } from "@/lib/types";
+import Agents from "./Agents";
+import Attacks from "./Attacks";
+import Day from "./Day";
+import Gate from "./Gate";
+import Proof from "./Proof";
 
-type Tab = "overview" | "transactions" | "agents" | "audit";
+const TABS = { gate: "Payments", agents: "Agents", proof: "Proof" };
+type Tab = keyof typeof TABS;
 
-export default function Dashboard() {
-  const [tab, setTab] = useState<Tab>("overview");
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [violations, setViolations] = useState<Violation[]>([]);
-  const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
-  const [auditReports, setAuditReports] = useState<AuditReport[]>([]);
-  const [flaggedOnly, setFlaggedOnly] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+interface Data {
+  stats: Stats;
+  status: Status;
+  transactions: Transaction[];
+  agents: Agent[];
+  waiting: Waiting[];
+  timeline: TimelineBucket[];
+}
 
-  const loadData = useCallback(async () => {
+async function load(): Promise<Data> {
+  const [stats, status, transactions, agents, waiting, timeline] = await Promise.all([
+    api.stats(),
+    api.status(),
+    api.transactions(),
+    api.agents(),
+    api.waiting(),
+    api.timeline(),
+  ]);
+  return { stats, status, transactions, agents, waiting, timeline };
+}
+
+function StopButton({ stopped, onChange }: { stopped: boolean; onChange: () => Promise<void> }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [error, setError] = useState(false);
+  async function set(value: boolean) {
     try {
-      const [s, t, a, v, tl, ar] = await Promise.all([
-        api.stats(),
-        api.transactions({ limit: 100, flagged_only: flaggedOnly }),
-        api.agents(),
-        api.violations(20),
-        api.timeline(24),
-        api.auditReports(),
-      ]);
-      setStats(s);
-      setTransactions(t);
-      setAgents(a);
-      setViolations(v);
-      setTimeline(tl);
-      setAuditReports(ar);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load data");
+      await api.stop(value);
+      setError(false);
+      dialog.current?.close();
+      await onChange();
+    } catch {
+      setError(true);
     }
-  }, [flaggedOnly]);
+  }
+  if (stopped)
+    return (
+      <button className="button bg-sheet text-ink hover:bg-paper" onClick={() => set(false)}>
+        {error ? "Try again to allow payments" : "Allow payments again"}
+      </button>
+    );
+  return (
+    <>
+      <button
+        className="cursor-pointer border-2 border-stop px-3.5 py-1.5 font-bold text-stop hover:bg-stop hover:text-sheet"
+        onClick={() => dialog.current?.showModal()}
+      >
+        Stop all payments
+      </button>
+      <dialog
+        ref={dialog}
+        aria-labelledby="stop-title"
+        className="m-auto w-[min(28rem,calc(100vw-2rem))] bg-sheet p-6 text-ink"
+      >
+        <h2 id="stop-title" className="wide text-xl font-bold">
+          Stop all payments?
+        </h2>
+        <p className="mt-2">
+          Every agent is refused until you allow payments again. Payments already on their way
+          cannot be called back.
+        </p>
+        {error && <p className="mt-2 text-stop">That did not work. Try again.</p>}
+        <div className="mt-5 flex gap-2">
+          <button className="button bg-stop hover:bg-stop/85" onClick={() => set(true)}>
+            Stop all payments
+          </button>
+          <button className="button-plain" onClick={() => dialog.current?.close()}>
+            Cancel
+          </button>
+        </div>
+      </dialog>
+    </>
+  );
+}
+
+export default function Dashboard({ demoMode }: { demoMode: boolean }) {
+  const [tab, setTab] = useState<Tab>("gate");
+  const [data, setData] = useState<Data | null>(null);
+  const [demo, setDemo] = useState<Demo | null>(null);
+  const [seenUpTo, setSeenUpTo] = useState(Infinity);
+  const [error, setError] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [next, demoInfo] = await Promise.all([load(), demoMode ? api.demo() : null]);
+      setData(next);
+      setDemo(demoInfo);
+      // Only what arrives after the first load is animated
+      setSeenUpTo((old) =>
+        old === Infinity ? Math.max(0, ...next.transactions.map((t) => t.id)) : old,
+      );
+      setError(false);
+    } catch {
+      setError(true);
+    }
+  }, [demoMode]);
 
   useEffect(() => {
-    const initial = setTimeout(loadData, 0);
-    const interval = setInterval(loadData, 5000);
+    let soon = setTimeout(refresh, 0);
+    const interval = setInterval(refresh, 5000);
+    const stream = new EventSource("/dashboard/stream");
+    // The event comes just before the decision is stored
+    stream.addEventListener("transaction", () => {
+      clearTimeout(soon);
+      soon = setTimeout(refresh, 250);
+    });
     return () => {
-      clearTimeout(initial);
+      clearTimeout(soon);
       clearInterval(interval);
+      stream.close();
     };
-  }, [loadData]);
+  }, [refresh]);
 
-  const tabs: { key: Tab; label: string }[] = [
-    { key: "overview", label: "Overview" },
-    { key: "transactions", label: "Transactions" },
-    { key: "agents", label: "Agents" },
-    { key: "audit", label: "Audit" },
-  ];
+  const names = useMemo(() => {
+    const found = new Map<string, string>();
+    for (const [a, n] of Object.entries(demo?.names ?? {})) found.set(a.toLowerCase(), n);
+    for (const a of data?.agents ?? []) if (a.name) found.set(a.address.toLowerCase(), a.name);
+    return found;
+  }, [data?.agents, demo?.names]);
+  const name = useCallback(
+    (address: string) => names.get(address.toLowerCase()) ?? short(address),
+    [names],
+  );
+
+  async function answer(id: string, approve: boolean) {
+    await api.answer(id, approve).catch(() => {}); // answered elsewhere: the reload shows it
+    await refresh();
+  }
+
+  const status = data?.status;
+  const watcher = status?.watcher;
+  const stopped = status?.stopped ?? false;
 
   return (
-    <div className="min-h-screen">
-      {/* Header */}
-      <header className="border-b border-gray-800 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center text-white font-bold text-sm">
-              PG
-            </div>
-            <div>
-              <h1 className="text-lg font-bold text-white">PayGuard</h1>
-              <p className="text-xs text-gray-500">
-                AI Agent Payment Security
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-6">
-            <div className="hidden md:flex items-center gap-3 text-xs text-gray-500">
-              <span className="px-2 py-1 rounded bg-gray-800 text-gray-400">Statistical</span>
-              <span className="text-gray-600">→</span>
-              <span className="px-2 py-1 rounded bg-blue-900/50 text-blue-300">ML (IsolationForest)</span>
-              <span className="text-gray-600">→</span>
-              <span className="px-2 py-1 rounded bg-purple-900/50 text-purple-300">LLM (Llama 3.1)</span>
-            </div>
-            <span className="text-xs text-gray-500">
-              X402 / Base Sepolia
+    <div className="mx-auto max-w-[1360px] px-3 pb-16 sm:px-6">
+      <header
+        className={`-mx-3 flex flex-wrap items-center gap-x-8 gap-y-3 px-3 py-4 sm:-mx-6 sm:px-6 ${stopped ? "bg-stop text-sheet" : ""}`}
+      >
+        <h1 className="wide text-2xl font-extrabold tracking-tight">PayGuard</h1>
+        <nav className="flex gap-5" aria-label="Main">
+          {(Object.keys(TABS) as Tab[]).map((t) => (
+            <button
+              key={t}
+              aria-current={tab === t ? "page" : undefined}
+              onClick={() => {
+                setTab(t);
+                setSeenUpTo(Math.max(0, ...(data?.transactions ?? []).map((tx) => tx.id)));
+              }}
+              className="cursor-pointer border-b-[3px] border-transparent py-1 aria-[current=page]:border-current aria-[current=page]:font-bold"
+            >
+              {TABS[t]}
+            </button>
+          ))}
+        </nav>
+        <div className="ml-auto flex flex-wrap items-center gap-4">
+          {status && (
+            <span>
+              {demo ? "Local copy of Base, no real money" : networkName(status.network)}
+              {status.testnet_mode && ", payments are simulated"}
             </span>
-            <div className="flex items-center gap-1.5">
-              <div className="w-2 h-2 rounded-full bg-emerald-500 pulse-green" />
-              <span className="text-xs text-emerald-400">Active</span>
-            </div>
-          </div>
+          )}
+          {status && <StopButton stopped={stopped} onChange={refresh} />}
         </div>
       </header>
 
-      {/* Tab nav */}
-      <nav className="border-b border-gray-800 px-6">
-        <div className="max-w-7xl mx-auto flex gap-1">
-          {tabs.map((t) => (
-            <button
-              key={t.key}
-              onClick={() => setTab(t.key)}
-              className={`px-4 py-3 text-sm transition-colors border-b-2 ${
-                tab === t.key
-                  ? "border-blue-500 text-blue-400"
-                  : "border-transparent text-gray-400 hover:text-gray-200"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-      </nav>
-
-      {/* Error */}
       {error && (
-        <div className="max-w-7xl mx-auto px-6 pt-4">
-          <div className="bg-red-900/30 border border-red-800 rounded-lg px-4 py-3 text-sm text-red-300">
-            {error} — Is the PayGuard server running?
-          </div>
-        </div>
+        <p role="alert" className="mb-4 bg-ink px-4 py-3 text-sheet sm:px-6">
+          {data
+            ? "The connection to PayGuard is lost, so this page is out of date. Trying again."
+            : "PayGuard does not answer. Check that the server runs and that PAYGUARD_API_URL points to it."}
+        </p>
+      )}
+      {watcher?.error && (
+        <p role="alert" className="mb-4 bg-hold px-4 py-3 sm:px-6">
+          Payments that go around PayGuard are not being noticed right now: {watcher.error}. If this
+          stays, set PAYMENT_RPC_URL to a node that allows eth_getLogs.
+        </p>
       )}
 
-      {/* Content */}
-      <main className="max-w-7xl mx-auto px-6 py-6 space-y-6">
-        {tab === "overview" && (
+      <main>
+        {data && tab === "gate" && (
           <>
-            <StatsCards stats={stats} />
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="lg:col-span-2">
-                <h3 className="text-sm font-medium text-gray-300 mb-2">
-                  Transaction Volume
-                </h3>
-                <TimelineChart data={timeline} />
-              </div>
-              <div>
-                <h3 className="text-sm font-medium text-gray-300 mb-2">
-                  Live Events
-                </h3>
-                <LiveFeed />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <div>
-                <h3 className="text-sm font-medium text-gray-300 mb-2">
-                  Recent Violations
-                </h3>
-                <ViolationLog violations={violations} />
-              </div>
-              <div>
-                <h3 className="text-sm font-medium text-gray-300 mb-2">
-                  Anomaly Score Distribution
-                </h3>
-                <ScoreDistribution transactions={transactions} />
-              </div>
-            </div>
-
-            <div>
-              <h3 className="text-sm font-medium text-gray-300 mb-2">
-                Recent Transactions
-              </h3>
-              <TransactionTable
-                transactions={transactions.slice(0, 20)}
-                showAgent
+            <p className="wide num max-w-[22ch] py-8 text-[clamp(2rem,5.4vw,4.25rem)] font-extrabold leading-[1.02] tracking-[-0.02em] sm:py-12">
+              {stopped
+                ? "All payments are stopped."
+                : `${money(data.stats.total_volume_usd)} went through today. ${money(data.stats.blocked_volume_usd)} was stopped.`}
+            </p>
+            <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_380px]">
+              <Gate
+                transactions={data.transactions}
+                waiting={data.waiting}
+                agents={data.agents.map((a) => a.address)}
+                name={name}
+                seenUpTo={seenUpTo}
+                onAnswer={answer}
               />
+              <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-1">
+                {demo && <Attacks demo={demo} onDone={refresh} />}
+                <Day data={data.timeline} />
+              </div>
             </div>
           </>
         )}
-
-        {tab === "transactions" && (
-          <>
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={flaggedOnly}
-                  onChange={(e) => setFlaggedOnly(e.target.checked)}
-                  className="rounded bg-gray-700 border-gray-600"
-                />
-                Flagged only
-              </label>
-              <button
-                onClick={loadData}
-                className="text-xs text-blue-400 hover:text-blue-300"
-              >
-                Refresh
-              </button>
-            </div>
-            <TransactionTable transactions={transactions} showAgent />
-          </>
+        {data && tab === "agents" && (
+          <Agents
+            agents={data.agents}
+            canCreate={data.status.wallets_enabled}
+            onChange={refresh}
+          />
         )}
-
-        {tab === "agents" && <AgentCards agents={agents} />}
-
-        {tab === "audit" && <AuditPanel reports={auditReports} onAudit={loadData} />}
+        {data && tab === "proof" && <Proof agents={data.agents} name={name} />}
+        {!data && !error && <p className="py-12 text-soft">Loading payments</p>}
       </main>
     </div>
   );
