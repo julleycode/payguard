@@ -151,7 +151,7 @@ async def status(request: Request):
         "stopped": await payments_stopped(),
         "network": os.getenv("NETWORK", "eip155:84532"),
         "testnet_mode": os.getenv("TESTNET_MODE", "true").lower() == "true",
-        "watcher": watch.state,  # whether spending outside PayGuard is being detected
+        "watcher": await watch.current_state(),  # whether spending outside PayGuard is being detected
         "wallets_enabled": getattr(request.app.state, "wallets", None) is not None,
         "receipt_key": receipts.public_key(),
     }

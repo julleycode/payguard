@@ -12,6 +12,7 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "sqlalchemy[asyncio]>=2.0.0",
     "aiosqlite>=0.20.0",
+    "asyncpg>=0.29.0",
     "pydantic>=2.0.0",
     "sse-starlette>=2.0.0",
     "httpx>=0.27.0",
@@ -28,9 +29,9 @@ dev = [
     "ruff>=0.6.0",
     "mcp>=2.4,<3",
 ]
-# Kept so existing `.[ml]` installs still work; these are core dependencies now.
+# Kept so existing `.[ml]` and `.[postgres]` installs still work; these are core dependencies now.
 ml = []
-postgres = ["asyncpg>=0.29.0"]
+postgres = []
 mcp = ["mcp>=2.4,<3"]
 
 [build-system]
@@ -51,4 +52,4 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/test_wallet_attacks.py" = ["F811"]  # fixtures imported from test_wallet
+"tests/test_{wallet_attacks,serverless}.py" = ["F811"]  # fixtures imported from test_wallet

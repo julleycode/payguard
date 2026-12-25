@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 from eth_abi import encode
 from sqlalchemy import delete, func, select, update
 
-from db.database import async_session
+from db.database import SERVERLESS, async_session
 from db.models import AgentProfile, OpenSettlement, OpenTransaction, Transaction
 from services import rpc
 
@@ -145,6 +145,9 @@ async def _loop(rpc_url: str) -> None:
 @asynccontextmanager
 async def reconciling(network: str):
     rpc_url = payment_rpc_url(network)
+    if SERVERLESS:
+        yield
+        return
     if not rpc_url:
         logger.warning("Set PAYMENT_RPC_URL to resolve pending payments on %s", network)
         yield

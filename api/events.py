@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 
 from sqlalchemy import text
 
-from db.database import DATABASE_URL, IS_POSTGRES, engine
+from db.database import DATABASE_URL, IS_POSTGRES, SERVERLESS, connect_args, engine
 
 logger = logging.getLogger("payguard.events")
 
@@ -31,6 +31,8 @@ def fan_out(message: str) -> None:
 
 
 async def publish(event: dict) -> None:
+    if SERVERLESS:  # no stream there, the dashboard asks every few seconds
+        return
     message = json.dumps(event, default=str)
     if not IS_POSTGRES:
         fan_out(message)
@@ -54,7 +56,7 @@ async def _listen() -> None:
     while True:
         conn = None
         try:
-            conn = await asyncpg.connect(dsn)
+            conn = await asyncpg.connect(dsn, ssl=connect_args.get("ssl"))
             closed = asyncio.Event()
             conn.add_termination_listener(lambda *_: closed.set())
             await conn.add_listener(CHANNEL, lambda _c, _pid, _ch, message: fan_out(message))
@@ -70,7 +72,7 @@ async def _listen() -> None:
 
 @asynccontextmanager
 async def listening():
-    task = asyncio.create_task(_listen()) if IS_POSTGRES else None
+    task = asyncio.create_task(_listen()) if IS_POSTGRES and not SERVERLESS else None
     try:
         yield
     finally:

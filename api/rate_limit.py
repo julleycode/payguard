@@ -6,6 +6,7 @@ import time
 from fastapi.responses import JSONResponse
 
 from api.auth import key_is_valid
+from db.database import SERVERLESS
 
 WINDOW = 60
 MAX_CLIENTS = 50_000
@@ -33,6 +34,8 @@ class RateLimitMiddleware:
             self.window = int(now // WINDOW)
             self.counts = {}
         client = scope["client"][0] if scope.get("client") else "unknown"
+        if SERVERLESS:  # Vercel sets this header itself, so a client cannot fake it
+            client = dict(scope["headers"]).get(b"x-forwarded-for", b"unknown").decode("latin-1")
         if client not in self.counts and len(self.counts) >= MAX_CLIENTS:
             client = "overflow"  # bounded memory: the rest share one allowance
         self.counts[client] = self.counts.get(client, 0) + 1

@@ -1,4 +1,6 @@
 import os
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from sqlalchemy import event, text
@@ -9,7 +11,13 @@ from .models import Base
 # Must run before the URL is read: this module is imported before main() runs.
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./payguard.db")
+# Vercel pauses a server between requests and may start many of them. Nothing can run in the
+# background there: a schedule calls /cron instead.
+SERVERLESS = os.getenv("VERCEL") == "1"
+
+DATABASE_URL = (
+    os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or "sqlite+aiosqlite:///./payguard.db"
+)
 
 # Hosting providers hand out postgres:// URLs; SQLAlchemy needs the async driver named
 for _prefix in ("postgres://", "postgresql://"):
@@ -17,6 +25,26 @@ for _prefix in ("postgres://", "postgresql://"):
         DATABASE_URL = "postgresql+asyncpg://" + DATABASE_URL.removeprefix(_prefix)
 
 IS_POSTGRES = DATABASE_URL.startswith("postgresql")
+
+connect_args = {}
+if IS_POSTGRES:
+    # Providers add options for other drivers, which asyncpg refuses. Only sslmode matters.
+    _url = urlsplit(DATABASE_URL)
+    _options = dict(parse_qsl(_url.query))
+    _ssl = _options.pop("sslmode", None) or _options.pop("ssl", None)
+    for _name in ("channel_binding", "supa", "pgbouncer", "workaround", "connect_timeout"):
+        _options.pop(_name, None)
+    DATABASE_URL = urlunsplit(_url._replace(query=urlencode(_options)))
+    if _ssl:
+        connect_args["ssl"] = _ssl
+    if SERVERLESS:
+        # Many servers share the database through a pooler, which may give each transaction
+        # another connection. Prepared statements must not be reused across them.
+        connect_args |= {
+            "statement_cache_size": 0,
+            "prepared_statement_cache_size": 0,
+            "prepared_statement_name_func": lambda: f"__payguard_{uuid4()}__",
+        }
 
 # Connections one server process may open on PostgreSQL: one for live events, the rest split
 # between queries and per-agent locks. Beyond that, requests wait instead of failing.
@@ -30,7 +58,9 @@ _pool = (
     else {}
 )
 
-engine = create_async_engine(DATABASE_URL, echo=False, pool_pre_ping=True, **_pool)
+engine = create_async_engine(
+    DATABASE_URL, echo=False, pool_pre_ping=True, connect_args=connect_args, **_pool
+)
 
 if engine.dialect.name == "sqlite":
 
