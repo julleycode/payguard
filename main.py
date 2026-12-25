@@ -4,6 +4,7 @@ Unified server: X402-gated endpoints + PayGuard pipeline + dashboard API.
 """
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import uvicorn
 from dotenv import load_dotenv
 from eth_utils import is_address
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -37,7 +38,7 @@ from api.routes import router as dashboard_router
 from api.wallets import add_error_handlers
 from api.wallets import admin as wallet_admin_router
 from api.wallets import agent as wallet_router
-from db.database import async_session, init_db
+from db.database import IS_POSTGRES, SERVERLESS, async_session, init_db
 from db.locks import single_server
 from payment_gateway.guard import PaymentGuard, payment_id
 from payment_gateway.reconcile import payment_rpc_url, reconciling
@@ -46,7 +47,7 @@ from services.market import market
 from wallet.chain import USDC
 from wallet.keys import master_key
 from wallet.service import WalletService
-from wallet.watch import watching
+from wallet.watch import run_scheduled, watching
 
 load_dotenv()
 
@@ -97,6 +98,10 @@ def check_config() -> None:
         problems.append("PAYGUARD_API_KEY is required when WALLET_MASTER_KEY is set")
     if wallets_on and NETWORK not in USDC:
         problems.append(f"Managed wallets work on {', '.join(USDC)}, not on {NETWORK}")
+    if SERVERLESS and not IS_POSTGRES:
+        problems.append("On Vercel, connect a PostgreSQL database; a local file would be lost")
+    if SERVERLESS and len(os.getenv("CRON_SECRET", "")) < 16:
+        problems.append("CRON_SECRET must have at least 16 characters on Vercel")
     if problems:
         raise RuntimeError("Invalid configuration: " + "; ".join(problems))
     if not os.getenv("PAYGUARD_API_KEY"):
@@ -192,6 +197,15 @@ def create_app() -> FastAPI:
             "network": NETWORK,
             "testnet_mode": TESTNET_MODE,
         }
+
+    @app.get("/cron")
+    async def cron(authorization: str = Header("")):
+        """Called every minute by Vercel's schedule, which sends CRON_SECRET."""
+        secret = os.getenv("CRON_SECRET", "")
+        given = authorization.removeprefix("Bearer ")
+        if not secret or not hmac.compare_digest(given.encode(), secret.encode()):
+            raise HTTPException(401, "Invalid or missing CRON_SECRET")
+        return await run_scheduled(payment_rpc_url(NETWORK), NETWORK)
 
     # --- Middleware (last added = outermost) ---
     app.add_middleware(PaymentMiddlewareASGI, routes=ROUTE_CONFIG, server=resource_server)

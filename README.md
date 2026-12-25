@@ -142,8 +142,8 @@ go through and are flagged; to have a person decide, set `approve_above` on a ma
 1. In `.env` set `TESTNET_MODE=false`, `NETWORK`, a `FACILITATOR_URL` that supports that
    network, `SERVER_EVM_ADDRESS`, `PAYGUARD_API_KEY` and `DASHBOARD_PASSWORD`. The server
    refuses to start on an unsafe combination.
-2. With SQLite, run one API process; a second one refuses to start. For several, install
-   `".[postgres]"`, set `DATABASE_URL=postgresql://...` and use `uvicorn main:app --workers N`.
+2. With SQLite, run one API process; a second one refuses to start. For several,
+   set `DATABASE_URL=postgresql://...` and use `uvicorn main:app --workers N`.
    Caps, replay protection and the live feed then work across processes. Each process opens up
    to `DB_MAX_CONNECTIONS` (20) connections, so with PostgreSQL's default limit of 100 run at
    most 4, or change either setting.
@@ -158,6 +158,23 @@ go through and are flagged; to have a person decide, set `approve_above` on a ma
 
 `python scripts/onchain_check.py` checks real USDC transfers on a local copy of Base Sepolia. It
 needs [Foundry's anvil](https://getfoundry.sh), but no funded wallet.
+
+### On Vercel
+
+Two projects from this repository:
+
+| Project | Root directory | Variables |
+|---|---|---|
+| API | `/` | The ones above, plus `CRON_SECRET` (16+ random characters) and `DB_MAX_CONNECTIONS=5` |
+| Dashboard | `dashboard` | `PAYGUARD_API_URL` (the API's address), `PAYGUARD_API_KEY`, `DASHBOARD_PASSWORD` |
+
+Connect a PostgreSQL database to the API project under Storage, for example Supabase or Neon.
+`DATABASE_URL` or `POSTGRES_URL` is then set for you, and the pooled address works. Without a
+database the API refuses to start, because spending limits would be forgotten.
+
+Servers there sleep between requests, so `vercel.json` calls `/cron` every minute for the
+background checks (needs the Pro plan). The dashboard refreshes every few seconds instead of
+streaming. If the schedule stops, the dashboard says so.
 
 ### Data licences
 

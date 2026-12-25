@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sse_starlette.sse import EventSourceResponse
@@ -15,7 +15,7 @@ from agents.auditor_agent import AuditorAgent
 from agents.orchestrator import PayGuardOrchestrator
 from api import events
 from api.auth import require_api_key
-from db.database import async_session
+from db.database import SERVERLESS, async_session
 from db.models import (
     COUNTED_STATUSES,
     AgentProfile,
@@ -41,6 +41,9 @@ orchestrator.on_event(events.publish)
 
 @router.get("/stream")
 async def event_stream():
+    if SERVERLESS:
+        return Response(status_code=204)  # tells the browser not to try again
+
     async def generate():
         queue: asyncio.Queue = asyncio.Queue(maxsize=events.MAX_QUEUED_EVENTS)
         events.subscribers.add(queue)

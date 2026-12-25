@@ -12,6 +12,7 @@ Not seen: ETH and other tokens leaving wallets whose key PayGuard does not hold.
 """
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -19,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from eth_utils import is_address
 from sqlalchemy import func, or_, select, update
 
-from db.database import async_session
+from db.database import SERVERLESS, async_session
 from db.locks import sender_lock
 from db.models import (
     COUNTED_STATUSES,
@@ -29,6 +30,7 @@ from db.models import (
     DecisionReceipt,
     OpenTransaction,
     PolicyViolation,
+    Setting,
     Transaction,
 )
 from payment_gateway import reconcile
@@ -45,7 +47,7 @@ MAX_SPAN = 200  # blocks per query; the public node allows no more
 MAX_QUERIES = 20  # per round
 ADDRESSES_PER_QUERY = 100
 
-# What /dashboard/watcher shows, so a watcher that cannot do its job does not go unnoticed
+# What /dashboard/status shows, so a watcher that cannot do its job does not go unnoticed
 state = {"running": False, "last_success": None, "error": None}
 
 
@@ -250,32 +252,76 @@ async def check_transactions(rpc_url: str) -> None:
                 await freeze_for_leaked_key(address)
 
 
+async def check_once(rpc_url: str, network: str) -> None:
+    errors = []
+    for check, args in (
+        (check_transactions, (rpc_url,)),
+        (watch_transfers, (rpc_url, network)),
+    ):
+        try:
+            await check(*args)
+        except Exception as e:
+            errors.append(str(e) or repr(e))
+    if errors and state["error"] is None:
+        logger.error(
+            "Spending outside PayGuard is not being checked: %s. If this stays, set "
+            "PAYMENT_RPC_URL to a node that allows eth_getLogs",
+            "; ".join(dict.fromkeys(errors)),
+        )
+    state["error"] = "; ".join(dict.fromkeys(errors)) or None
+    if not errors:
+        state["last_success"] = datetime.now(timezone.utc).isoformat()
+
+
 async def _loop(rpc_url: str, network: str) -> None:
     while True:
         await asyncio.sleep(reconcile.INTERVAL)
-        errors = []
-        for check, args in (
-            (check_transactions, (rpc_url,)),
-            (watch_transfers, (rpc_url, network)),
-        ):
-            try:
-                await check(*args)
-            except Exception as e:
-                errors.append(str(e) or repr(e))
-        if errors and state["error"] is None:
-            logger.error(
-                "Spending outside PayGuard is not being checked: %s. If this stays, set "
-                "PAYMENT_RPC_URL to a node that allows eth_getLogs",
-                "; ".join(dict.fromkeys(errors)),
-            )
-        state["error"] = "; ".join(dict.fromkeys(errors)) or None
-        if not errors:
-            state["last_success"] = datetime.now(timezone.utc).isoformat()
+        await check_once(rpc_url, network)
+
+
+async def run_scheduled(rpc_url: str | None, network: str) -> dict:
+    """One round of all background checks, for servers that cannot run them by themselves."""
+    if not rpc_url:
+        return {**state, "error": "PAYMENT_RPC_URL is not set"}
+    try:
+        await reconcile.reconcile(rpc_url)
+    except Exception as e:
+        logger.warning("Could not check pending payments, will retry: %r", e)
+    if network in chain.USDC:
+        await check_once(rpc_url, network)
+    # Another server may answer the dashboard, so the result goes to the database
+    result = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "error": (state["error"] or "")[:100] or None,
+    }
+    async with async_session() as session:
+        await session.merge(Setting(key="watcher", value=json.dumps(result)[:200]))
+        if not result["error"]:
+            await session.merge(Setting(key="watcher_success", value=result["at"]))
+        await session.commit()
+    return result
+
+
+async def current_state() -> dict:
+    if not SERVERLESS:
+        return state
+    async with async_session() as session:
+        last = await session.get(Setting, "watcher")
+        success = await session.get(Setting, "watcher_success")
+    if last is None:
+        return {"running": False, "last_success": None, "error": None}
+    result = json.loads(last.value)
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(result["at"])
+    return {
+        "running": age < timedelta(minutes=5),  # otherwise the schedule has stopped
+        "last_success": success and success.value,
+        "error": result["error"],
+    }
 
 
 @asynccontextmanager
 async def watching(network: str, rpc_url: str | None):
-    if not rpc_url or network not in chain.USDC:
+    if SERVERLESS or not rpc_url or network not in chain.USDC:
         yield
         return
     state.update(running=True, last_success=None, error=None)
